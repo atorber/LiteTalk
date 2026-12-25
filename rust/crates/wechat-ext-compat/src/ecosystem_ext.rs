@@ -965,6 +965,12 @@ pub struct GlobalSearchResultItem {
     pub index_day_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub index_series: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_timestamps: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_date_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_rate_sign: Option<i8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1009,6 +1015,7 @@ pub fn search_business_type_for_category(category: &str) -> u64 {
         "service" | "services" => 20_971_520,
         "wiki" | "baike" => 262_144,
         "novel" | "book" => 1024,
+        "wxindex" | "index" | "wechatindex" => 8192,
         _ => 0,
     }
 }
@@ -1200,6 +1207,7 @@ fn push_unique_search_item(items: &mut Vec<GlobalSearchResultItem>, item: Global
         && item.listen_id.is_none()
         && item.sns_feed_id.is_none()
         && item.index_value.is_none()
+        && item.index_series.is_empty()
         && item.summary.trim().is_empty()
     {
         return;
@@ -1621,29 +1629,396 @@ fn json_u64_any(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str])
     keys.iter().find_map(|k| {
         obj.get(*k).and_then(|v| {
             v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                })
                 .or_else(|| v.as_str().and_then(|s| s.trim().replace(',', "").parse::<u64>().ok()))
         })
     })
 }
 
-fn json_u64_series_any(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Vec<u64> {
-    for k in keys {
-        if let Some(arr) = obj.get(*k).and_then(|v| v.as_array()) {
-            let vals: Vec<u64> = arr
-                .iter()
-                .filter_map(|e| {
-                    e.as_u64()
-                        .or_else(|| e.get("value").or_else(|| e.get("index")).and_then(|x| x.as_u64()))
-                        .or_else(|| e.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                })
-                .take(31)
-                .collect();
-            if vals.len() >= 2 {
-                return vals;
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn ymd_to_unix_utc8(y: i64, m: i64, d: i64) -> Option<u64> {
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let secs = days * 86_400 + 4 * 3_600; // 12:00 CST (UTC+8)
+    u64::try_from(secs).ok()
+}
+
+fn format_wxindex_date_label_cn(ts_secs: u64) -> Option<String> {
+    if ts_secs == 0 {
+        return None;
+    }
+    let cst_secs = (ts_secs as i64).saturating_add(8 * 3_600);
+    let days = cst_secs.div_euclid(86_400);
+    let (_, m, d) = civil_from_days(days);
+    Some(format!("{m}月{d}日指数"))
+}
+
+fn parse_wxindex_timestamp(val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        if (19_000_000..=29_999_999).contains(&n) {
+            let y = (n / 10_000) as i64;
+            let m = ((n / 100) % 100) as i64;
+            let d = (n % 100) as i64;
+            return ymd_to_unix_utc8(y, m, d);
+        }
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+            let y: i64 = s[0..4].parse().ok()?;
+            let m: i64 = s[4..6].parse().ok()?;
+            let d: i64 = s[6..8].parse().ok()?;
+            return ymd_to_unix_utc8(y, m, d);
+        }
+        if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+            let y: i64 = s[0..4].parse().ok()?;
+            let m: i64 = s[5..7].parse().ok()?;
+            let d: i64 = s[8..10].parse().ok()?;
+            return ymd_to_unix_utc8(y, m, d);
+        }
+        if let Ok(n) = s.parse::<u64>() {
+            return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        }
+    }
+    None
+}
+
+fn is_search_container_element(m: &serde_json::Map<String, serde_json::Value>) -> bool {
+    [
+        "items",
+        "list",
+        "docList",
+        "resultList",
+        "docs",
+        "docUrl",
+        "doc_url",
+        "jumpUrl",
+        "jump_url",
+        "sectionName",
+    ]
+    .iter()
+    .any(|k| m.contains_key(*k))
+}
+
+fn parse_wxindex_str_csv(raw: &str) -> Option<Vec<u64>> {
+    let mut vals: Vec<u64> = raw
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+        .map(|n| n as u64)
+        .collect();
+    if vals.len() >= 2 {
+        if vals.len() > 30 {
+            vals.drain(0..(vals.len() - 30));
+        }
+        return Some(vals);
+    }
+    None
+}
+
+fn parse_nested_json_array(val: Option<&serde_json::Value>) -> Option<Vec<serde_json::Value>> {
+    let val = val?;
+    if let Some(arr) = val.as_array() {
+        return Some(arr.clone());
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| s.starts_with('[')) {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
+            return Some(arr);
+        }
+    }
+    None
+}
+
+fn extract_wxindex_points(obj: &serde_json::Map<String, serde_json::Value>) -> (Vec<u64>, Vec<u64>) {
+    for k in ["wxindex_str", "wxindexStr"] {
+        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
+            if let Some(vals) = parse_wxindex_str_csv(raw) {
+                return (vals, Vec::new());
             }
         }
     }
-    Vec::new()
+    for gk in ["group_wxindex", "groupWxindex"] {
+        if let Some(arr) = parse_nested_json_array(obj.get(gk)) {
+            for entry in arr {
+                if let Some(m) = entry.as_object() {
+                    for k in ["wxindex_str", "wxindexStr"] {
+                        if let Some(raw) = m.get(k).and_then(|v| v.as_str()) {
+                            if let Some(vals) = parse_wxindex_str_csv(raw) {
+                                return (vals, Vec::new());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let array_keys = [
+        "data",
+        "time_indexes",
+        "timeIndexes",
+        "trend",
+        "trendList",
+        "trend_list",
+        "indexList",
+        "index_list",
+        "indexes",
+        "series",
+        "dataList",
+        "data_list",
+        "values",
+        "points",
+        "wxindex_list",
+        "wxindexList",
+        "day_index_list",
+        "dayIndexList",
+        "index_data",
+        "indexData",
+        "chartData",
+        "chart_data",
+        "lineData",
+        "line_data",
+    ];
+    for k in array_keys {
+        if let Some(arr) = parse_nested_json_array(obj.get(k)) {
+            if arr
+                .iter()
+                .filter_map(|e| e.as_object())
+                .any(is_search_container_element)
+            {
+                continue;
+            }
+            let mut vals = Vec::new();
+            let mut ts = Vec::new();
+            let mut all_have_ts = true;
+            for entry in &arr {
+                let t_opt = entry.as_object().and_then(|m| {
+                    ["timestamp", "time", "ts", "date", "ymd", "day", "x"]
+                        .iter()
+                        .find_map(|tk| m.get(*tk).and_then(parse_wxindex_timestamp))
+                });
+                let v_opt = entry
+                    .as_u64()
+                    .or_else(|| entry.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .or_else(|| {
+                        entry
+                            .as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f.round() as u64)
+                    })
+                    .or_else(|| {
+                        entry
+                            .as_str()
+                            .and_then(|s| s.trim().replace(',', "").parse::<u64>().ok())
+                    })
+                    .or_else(|| {
+                        entry.as_object().and_then(|m| {
+                            json_u64_any(
+                                m,
+                                &[
+                                    "index",
+                                    "value",
+                                    "score",
+                                    "wxindex",
+                                    "wxIndex",
+                                    "indexValue",
+                                    "index_value",
+                                    "heatValue",
+                                    "wxindex_value",
+                                    "wxindexValue",
+                                    "dayIndex",
+                                    "day_index",
+                                ],
+                            )
+                            .or_else(|| {
+                                t_opt.and_then(|_| json_u64_any(m, &["num", "y"]))
+                            })
+                        })
+                    });
+                let Some(v) = v_opt else { continue };
+                if let Some(t) = t_opt {
+                    ts.push(t);
+                } else {
+                    all_have_ts = false;
+                }
+                vals.push(v);
+            }
+            if vals.len() >= 2 {
+                if vals.len() > 30 {
+                    let drop = vals.len() - 30;
+                    vals.drain(0..drop);
+                    if all_have_ts && ts.len() >= drop {
+                        ts.drain(0..drop);
+                    }
+                }
+                if !all_have_ts || ts.len() != vals.len() {
+                    ts.clear();
+                }
+                return (vals, ts);
+            }
+        }
+    }
+    (Vec::new(), Vec::new())
+}
+
+fn extract_wxindex_rate(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    series: &[u64],
+) -> (Option<String>, Option<i8>) {
+    let explicit_sign = obj
+        .get("isUp")
+        .or_else(|| obj.get("rise"))
+        .and_then(|v| v.as_bool())
+        .map(|up| if up { 1i8 } else { -1i8 })
+        .or_else(|| {
+            ["sign", "direction", "changeType"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(|v| v.as_i64()))
+                .map(|n| if n > 0 { 1 } else if n < 0 { -1 } else { 0 })
+        });
+    let rate_keys = [
+        "dayRate", "day_rate", "ringRate", "ring_rate", "changeRate", "change_rate",
+        "dailyRate", "rateStr", "dayRatio", "day_ratio", "ratio",
+    ];
+    for k in rate_keys {
+        if let Some(val) = obj.get(k) {
+            if let Some(s) = val.as_str().map(clean_search_html).filter(|s| !s.is_empty()) {
+                let sign = explicit_sign.unwrap_or_else(|| {
+                    if s.starts_with('-') || s.contains('▼') {
+                        -1
+                    } else if s.starts_with('+') || s.contains('▲') {
+                        1
+                    } else {
+                        let num = s.trim_end_matches('%').trim().parse::<f64>().unwrap_or(0.0);
+                        if num < 0.0 { -1 } else if num > 0.0 { 1 } else { 0 }
+                    }
+                });
+                return (Some(s), Some(sign));
+            }
+            if let Some(n) = val.as_f64() {
+                let pct = if k.to_ascii_lowercase().contains("ratio") && n.abs() <= 2.0 {
+                    n * 100.0
+                } else {
+                    n
+                };
+                let sign = explicit_sign.unwrap_or_else(|| {
+                    if pct > 0.0 { 1 } else if pct < 0.0 { -1 } else { 0 }
+                });
+                let formatted = if sign < 0 {
+                    format!("-{:.2}%", pct.abs())
+                } else if sign > 0 {
+                    format!("+{:.2}%", pct.abs())
+                } else {
+                    "0.00%".into()
+                };
+                return (Some(formatted), Some(sign));
+            }
+        }
+    }
+    if series.len() >= 2 {
+        let last = series[series.len() - 1];
+        let prev = series[series.len() - 2];
+        if last > 0 && prev > 0 {
+            let sign = if last > prev { 1 } else if last < prev { -1 } else { 0 };
+            let pct = (last.abs_diff(prev) as f64 / prev as f64) * 100.0;
+            let formatted = if sign < 0 {
+                format!("-{pct:.2}%")
+            } else if sign > 0 {
+                format!("+{pct:.2}%")
+            } else {
+                "0.00%".into()
+            };
+            return (Some(formatted), Some(sign));
+        } else if prev == 0 && last > 0 {
+            return (Some("+100.00%".into()), Some(1));
+        } else if prev == 0 && last == 0 {
+            return (Some("0.00%".into()), Some(0));
+        } else {
+            return (Some("-100.00%".into()), Some(-1));
+        }
+    }
+    (None, None)
+}
+
+fn parse_nested_json_obj(val: Option<&serde_json::Value>) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let val = val?;
+    if let Some(m) = val.as_object() {
+        return Some(m.clone());
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
+        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(s) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn extract_nested_weapp_info(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    extra: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut candidates: Vec<&serde_json::Map<String, serde_json::Value>> = vec![obj];
+    if let Some(ex) = extra {
+        candidates.push(ex);
+    }
+    for container_key in ["jumpInfo", "jump_info", "weappInfo", "weapp_info", "weapp", "action", "actionInfo", "boxInfo"] {
+        if let Some(m) = obj.get(container_key).and_then(|v| v.as_object()) {
+            candidates.push(m);
+        }
+        if let Some(ex) = extra {
+            if let Some(m) = ex.get(container_key).and_then(|v| v.as_object()) {
+                candidates.push(m);
+            }
+        }
+    }
+    let mut uname = None;
+    let mut app_id = None;
+    let mut path = None;
+    for m in candidates {
+        if uname.is_none() {
+            uname = json_str_any(m, &["weappUserName", "weapp_username", "weappUsername", "userName", "user_name", "username"])
+                .filter(|s| s.ends_with("@app"))
+                .map(str::to_owned);
+        }
+        if app_id.is_none() {
+            app_id = json_str_any(m, &["appId", "appid", "weappAppId", "weapp_appid", "app_id"])
+                .filter(|s| s.starts_with("wx"))
+                .map(str::to_owned);
+        }
+        if path.is_none() {
+            path = json_str_any(m, &["weappPath", "weapp_path", "relativeURL", "relativeUrl", "relative_url", "pagePath", "page_path", "path"])
+                .map(str::to_owned);
+        }
+    }
+    (uname, app_id, path)
 }
 
 fn json_price_any(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -1672,7 +2047,7 @@ fn extract_search_json_depth(
     related_queries: &mut Vec<String>,
     depth: u8,
 ) {
-    if depth > 10 || (items.len() >= 60 && suggestions.len() >= 20) {
+    if depth > 18 || (items.len() >= 60 && suggestions.len() >= 20) {
         return;
     }
     match val {
@@ -1800,11 +2175,141 @@ fn extract_search_json_depth(
             let duration_ms = json_u32_any(obj, &["durationMs", "duration_ms"]);
             let service_type = json_u32_any(obj, &["serviceType", "service_type", "verifyType", "brandFlag"]).unwrap_or(0);
             let is_service_account = matches!(category, "serviceAccounts" | "serviceAccount") || service_type == 2;
-            let index_value = json_u64_any(obj, &["index", "indexValue", "wxIndex", "heatValue", "score", "dayIndex"]);
-            let index_day_rate = json_str_any(obj, &["dayRate", "ringRate", "changeRate", "dailyRate", "rateStr"])
+            let is_wxindex_cat = matches!(category, "wxindex" | "index" | "wechatindex");
+            let wx_source_obj = [
+                "source",
+                "wxindex",
+                "wxindexData",
+                "wxindexInfo",
+                "wxindex_info",
+                "wxindex_data",
+                "cardData",
+                "cardInfo",
+                "extInfo",
+                "boxInfo",
+                "detail",
+                "displayData",
+                "indexData",
+                "indexInfo",
+                "itemInfo",
+                "item_info",
+                "widgetData",
+                "widget_data",
+                "content",
+                "result",
+            ]
+            .iter()
+            .find_map(|k| parse_nested_json_obj(obj.get(*k)))
+            .or_else(|| parse_nested_json_obj(obj.get("data")));
+            let has_search_children = ["items", "docList", "resultList", "docs"]
+                .iter()
+                .any(|k| obj.get(*k).and_then(|v| v.as_array()).is_some())
+                || obj
+                    .get("data")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.as_object())
+                            .any(is_search_container_element)
+                    });
+            let (mut index_series, mut index_timestamps) = wx_source_obj
+                .as_ref()
+                .map(extract_wxindex_points)
+                .unwrap_or_default();
+            if index_series.is_empty() && !has_search_children {
+                let (s2, t2) = extract_wxindex_points(obj);
+                index_series = s2;
+                index_timestamps = t2;
+            }
+            let index_value_keys_with_score = [
+                "index", "indexValue", "index_value", "wxIndex", "wx_index",
+                "heatValue", "score", "dayIndex", "day_index", "curIndex", "latestIndex",
+            ];
+            let index_value_keys_strict = [
+                "index", "indexValue", "index_value", "wxIndex", "wx_index",
+                "heatValue", "dayIndex", "day_index", "curIndex", "latestIndex",
+            ];
+            let index_value = wx_source_obj
+                .as_ref()
+                .and_then(|m| json_u64_any(m, &index_value_keys_with_score))
+                .or_else(|| {
+                    if !has_search_children {
+                        json_u64_any(obj, &index_value_keys_strict)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| index_series.last().copied());
+            let index_date_keys = ["dateStr", "dateLabel", "indexDate", "updateDate"];
+            let index_date_label = wx_source_obj
+                .as_ref()
+                .and_then(|m| json_str_any(m, &index_date_keys))
+                .or_else(|| json_str_any(obj, &index_date_keys))
                 .map(clean_search_html)
-                .filter(|s| !s.is_empty());
-            let index_series = json_u64_series_any(obj, &["trend", "indexList", "series", "dataList", "values"]);
+                .filter(|s| !s.is_empty())
+                .or_else(|| index_timestamps.last().copied().and_then(format_wxindex_date_label_cn));
+            let (index_day_rate, index_rate_sign) = {
+                let r1 = wx_source_obj
+                    .as_ref()
+                    .map(|m| extract_wxindex_rate(m, &index_series))
+                    .unwrap_or((None, None));
+                if r1.0.is_some() {
+                    r1
+                } else {
+                    extract_wxindex_rate(obj, &index_series)
+                }
+            };
+            let is_wxindex_card = (index_value.is_some() || !index_series.is_empty())
+                && (!has_search_children || wx_source_obj.is_some());
+            if is_wxindex_cat && !is_wxindex_card {
+                for (_, child) in obj.iter() {
+                    match child {
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_) | serde_json::Value::String(_) => {
+                            extract_search_json_depth(child, category, items, suggestions, related_queries, depth + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            if is_wxindex_card {
+                let wx_title = if !title.is_empty() {
+                    title.clone()
+                } else {
+                    wx_source_obj
+                        .as_ref()
+                        .and_then(|m| json_str_any(m, &["title", "query", "word", "keyword"]))
+                        .or_else(|| json_str_any(obj, &["query", "word", "keyword"]))
+                        .map(clean_search_html)
+                        .unwrap_or_else(|| "微信指数".into())
+                };
+                let (nest_uname, nest_appid, nest_path) =
+                    extract_nested_weapp_info(obj, wx_source_obj.as_ref());
+                push_unique_search_item(items, GlobalSearchResultItem {
+                    title: wx_title,
+                    summary: clean_search_html(
+                        json_str_any(obj, &["summary", "digest", "desc", "description"]).unwrap_or(""),
+                    ),
+                    url: url.to_owned(),
+                    source: "微信指数".into(),
+                    category: category.to_owned(),
+                    biz_username: None,
+                    icon_url,
+                    item_type: Some("wxindex".into()),
+                    weapp_username: weapp_username.or(nest_uname).or_else(|| Some("gh_935b85261f35@app".into())),
+                    weapp_path: weapp_path.or(nest_path),
+                    publish_time,
+                    weapp_app_id: weapp_app_id.or(nest_appid).or_else(|| Some("wxc026e7662ec26a3a".into())),
+                    index_value,
+                    index_day_rate,
+                    index_series,
+                    index_timestamps,
+                    index_date_label,
+                    index_rate_sign,
+                    ..Default::default()
+                });
+                return;
+            }
             let sns_feed_id = json_str_any(obj, &["snsFeedId", "snsId", "feedId", "objectId"])
                 .filter(|_| matches!(category, "moments" | "sns" | "timeline"))
                 .map(str::to_owned);
@@ -1867,20 +2372,16 @@ fn extract_search_json_depth(
                 )
                 .unwrap_or("微信搜索");
                 let source = clean_search_html(source_raw);
-                let item_type = if index_value.is_some() || matches!(category, "wxindex" | "index" | "wechatindex") {
-                    "wxindex"
-                } else {
-                    infer_search_item_type(
-                        category,
-                        url,
-                        biz_username.as_deref(),
-                        weapp_username.as_deref(),
-                        weapp_app_id.as_deref(),
-                        finder_object_id.as_deref(),
-                        listen_id.as_deref(),
-                        is_service_account,
-                    )
-                };
+                let item_type = infer_search_item_type(
+                    category,
+                    url,
+                    biz_username.as_deref(),
+                    weapp_username.as_deref(),
+                    weapp_app_id.as_deref(),
+                    finder_object_id.as_deref(),
+                    listen_id.as_deref(),
+                    is_service_account,
+                );
                 push_unique_search_item(items, GlobalSearchResultItem {
                     title,
                     summary,
@@ -1915,6 +2416,9 @@ fn extract_search_json_depth(
                     index_value,
                     index_day_rate,
                     index_series,
+                    index_timestamps,
+                    index_date_label,
+                    index_rate_sign,
                 });
             }
             for (_, child) in obj.iter() {
@@ -2830,6 +3334,222 @@ pub async fn global_web_search_ext_guarded<F: Fn() -> Result<()>>(
         return Ok(merged);
     }
 
+    // 0b. WeChat Index (`businessType = 8192`) self-contained early return:
+    // NEVER fall through to PardusSearch (CGI 1076), businessType=0 web search, or SearchContact.
+    if matches!(cat.as_str(), "wxindex" | "index" | "wechatindex") {
+        if offset > 0 {
+            return Ok(WebSearchReply::default());
+        }
+        let idx_routes = [
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 22u32, 8192u64), // S1S_VERTICAL
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 14u32, 8192u64), // VERTICAL
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20u32, 8192u64), // S1S
+            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3u32, 8192u64),  // GLOBAL
+        ];
+        let _ = try_web_search_routes(
+            rpc,
+            &idx_routes,
+            &q,
+            &cat,
+            0,
+            &search_id,
+            &session_id,
+            &[],
+            &mut merged,
+            &mut last_err,
+            &before_submit,
+        )
+        .await;
+
+        if merged.items.is_empty() {
+            for scene in [22u32, 20u32] {
+                let req_json = serde_json::json!({
+                    "IsHomePage": 0,
+                    "Keyword": q,
+                    "Offset": 0,
+                    "BusinessType": "8192",
+                    "CliVersion": WEB_SEARCH_CLI_VERSION,
+                    "Scene": scene,
+                    "SearchID": search_id,
+                    "SceneActionType": 1,
+                    "Language": "zh_CN",
+                    "SessionID": session_id,
+                    "SugID": "",
+                    "DisplayPattern": 2,
+                    "ExtReqParams": [],
+                    "NumConditions": [],
+                    "TagInfo": {},
+                    "MatchUserList": [],
+                })
+                .to_string();
+                if let Ok(resp_json) = h5_ext_transfer_guarded(
+                    rpc,
+                    "search",
+                    H5_SEARCH_URL,
+                    u32::from(MM_PC_WEB_SEARCH_CGI),
+                    MM_PC_WEB_SEARCH_PATH,
+                    &req_json,
+                    &before_submit,
+                )
+                .await
+                {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_json) {
+                        extract_search_json_full(
+                            &val,
+                            "wxindex",
+                            &mut merged.items,
+                            &mut merged.suggestions,
+                            &mut merged.related_queries,
+                        );
+                    }
+                }
+                if !merged.items.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        if merged.items.is_empty() {
+            let comm_req = serde_json::json!({
+                "query": q,
+                "keyword": q,
+                "offset": 0,
+                "businessType": 8192u64,
+                "scene": 22,
+                "h5Version": WEB_SEARCH_CLI_VERSION,
+                "searchId": search_id,
+                "sessionId": session_id,
+                "language": "zh_CN",
+            })
+            .to_string();
+            let req_id_copy = request_id.clone();
+            if let Ok(reply) = call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    Ok((
+                        SEARCH_WEB_QUERY_CGI,
+                        Cow::Borrowed(SEARCH_WEB_QUERY_PATH),
+                        encode_search_web_query_request(&comm_req, &req_id_copy)?,
+                    ))
+                },
+                |_, raw| decode_search_json_or_pb(raw, "wxindex"),
+                &before_submit,
+            )
+            .await
+            {
+                merge_web_search_reply(&mut merged, reply);
+            }
+        }
+
+        if merged.items.is_empty() {
+            let q_copy = q.clone();
+            let sid_copy = search_id.clone();
+            let sess_copy = session_id.clone();
+            if let Ok(reply) = call_cgi_ios_first(
+                rpc,
+                move |_, _| {
+                    Ok((
+                        MM_PC_WEB_SEARCH_CGI,
+                        Cow::Borrowed(MM_PC_WEB_SEARCH_PATH),
+                        encode_web_search_request_with_offset(&q_copy, 8192, 22, 0, &sid_copy, &sess_copy)?,
+                    ))
+                },
+                |_, raw| decode_search_json_or_pb(raw, "wxindex"),
+                &before_submit,
+            )
+            .await
+            {
+                merge_web_search_reply(&mut merged, reply);
+            }
+        }
+
+        // Last-resort fallback: query comprehensive search with "<q> 微信指数",
+        // keeping only genuine wxindex cards via strict retain below.
+        if merged.items.is_empty() {
+            let idx_query = if q.contains("微信指数") {
+                q.clone()
+            } else {
+                format!("{q} 微信指数")
+            };
+            let fallback_routes = [(MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20u32, 0u64)];
+            let _ = try_web_search_routes(
+                rpc,
+                &fallback_routes,
+                &idx_query,
+                "wxindex",
+                0,
+                &search_id,
+                &session_id,
+                &[],
+                &mut merged,
+                &mut last_err,
+                &before_submit,
+            )
+            .await;
+
+            if merged.items.is_empty() {
+                let req_json = serde_json::json!({
+                    "IsHomePage": 1,
+                    "Keyword": idx_query,
+                    "Offset": 0,
+                    "BusinessType": "0",
+                    "CliVersion": WEB_SEARCH_CLI_VERSION,
+                    "Scene": 20,
+                    "SearchID": search_id,
+                    "SceneActionType": 1,
+                    "Language": "zh_CN",
+                    "SessionID": session_id,
+                    "SugID": "",
+                    "DisplayPattern": 2,
+                    "ExtReqParams": [],
+                    "NumConditions": [],
+                    "TagInfo": {},
+                    "MatchUserList": [],
+                })
+                .to_string();
+                if let Ok(resp_json) = h5_ext_transfer_guarded(
+                    rpc,
+                    "search",
+                    H5_SEARCH_URL,
+                    u32::from(MM_PC_WEB_SEARCH_CGI),
+                    MM_PC_WEB_SEARCH_PATH,
+                    &req_json,
+                    &before_submit,
+                )
+                .await
+                {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp_json) {
+                        extract_search_json_full(
+                            &val,
+                            "wxindex",
+                            &mut merged.items,
+                            &mut merged.suggestions,
+                            &mut merged.related_queries,
+                        );
+                    }
+                }
+            }
+        }
+
+        merged.items.retain(|it| {
+            it.item_type.as_deref() == Some("wxindex")
+                && (it.index_value.is_some() || !it.index_series.is_empty())
+        });
+        merged.related_queries.clear();
+        merged.has_more = false;
+        merged.next_offset = 0;
+
+        if !merged.items.is_empty() {
+            return Ok(merged);
+        }
+        if let Some(err) = last_err {
+            if !wechat_ext_rpc::is_session_rejected_any(&err) {
+                return Err(err);
+            }
+        }
+        return Ok(merged);
+    }
+
     // 1. Native iOS PardusSearch (CGI 1076) on initial query for instant structured results
     if offset == 0 && !matches!(cat.as_str(), "channels" | "finder" | "video") {
         let q_p = q.clone();
@@ -2877,10 +3597,6 @@ pub async fn global_web_search_ext_guarded<F: Fn() -> Result<()>>(
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 20_971_520),
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 64),
         ],
-        "wxindex" | "index" | "wechatindex" => vec![
-            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, 0),
-            (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3, 0),
-        ],
         _ => vec![
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20, business_type),
             (MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 3, business_type),
@@ -2896,29 +3612,9 @@ pub async fn global_web_search_ext_guarded<F: Fn() -> Result<()>>(
         "shop" | "goods" => vec![("verticalType", "goods")],
         "novel" | "book" => vec![("verticalType", "novel")],
         "wiki" | "baike" => vec![("verticalType", "baike")],
-        "wxindex" | "index" | "wechatindex" => vec![("verticalType", "wxindex")],
         "serviceAccounts" | "serviceAccount" => vec![("verticalType", "service_account")],
         _ => Vec::new(),
     };
-
-    if matches!(cat.as_str(), "wxindex" | "index" | "wechatindex") && offset == 0 {
-        let q_idx = format!("{q} 微信指数");
-        let idx_routes = [(MM_WEB_SEARCH_CGI, MM_WEB_SEARCH_PATH, 20u32, 0u64)];
-        let _ = try_web_search_routes(
-            rpc,
-            &idx_routes,
-            &q_idx,
-            &cat,
-            0,
-            &search_id,
-            &session_id,
-            &extra_kv,
-            &mut merged,
-            &mut last_err,
-            &before_submit,
-        )
-        .await;
-    }
 
     if try_web_search_routes(
         rpc,
@@ -11240,6 +11936,7 @@ mod tests {
         assert_eq!(search_business_type_for_category("channels"), 4_194_304);
         assert_eq!(search_business_type_for_category("service"), 20_971_520);
         assert_eq!(search_business_type_for_category("wiki"), 262_144);
+        assert_eq!(search_business_type_for_category("wxindex"), 8192);
         assert_eq!(WEB_SEARCH_CONFIG_CGI, 1948);
         assert_eq!(SEARCH_WEB_QUERY_CGI, 2975);
 
@@ -11631,7 +12328,7 @@ mod tests {
         assert_eq!(dec_sns.items[0].sns_publisher.as_deref(), Some("wxid_alice"));
         assert_eq!(dec_sns.items[0].title, "Weekend coffee");
 
-        // WxIndex JSON extraction
+        // WxIndex JSON extraction (legacy + native 148-wxindex container + non-index filtering)
         let idx_val = serde_json::json!({
             "data": [{
                 "title": "AI",
@@ -11649,7 +12346,163 @@ mod tests {
         assert_eq!(idx_items[0].item_type.as_deref(), Some("wxindex"));
         assert_eq!(idx_items[0].index_value, Some(12504321));
         assert_eq!(idx_items[0].index_day_rate.as_deref(), Some("+14.2%"));
+        assert_eq!(idx_items[0].index_rate_sign, Some(1));
         assert_eq!(idx_items[0].index_series, vec![100, 120, 150, 180]);
+
+        let native_wxindex_val = serde_json::json!({
+            "data": [
+                {
+                    "type": 1058,
+                    "source": {
+                        "title": "眼泪 - 微信指数",
+                        "data": [
+                            { "timestamp": 1765814400u64, "index": 13123674u64 },
+                            { "timestamp": 1765900800u64, "index": 12185331u64 }
+                        ]
+                    },
+                    "jumpInfo": {
+                        "userName": "gh_935b85261f35@app",
+                        "relativeURL": "/page/detail/detail?q=%E7%9C%BC%E6%B3%AA"
+                    }
+                },
+                {
+                    "title": "Unrelated article",
+                    "docUrl": "https://mp.weixin.qq.com/s/xyz",
+                    "digest": "Should be filtered out"
+                }
+            ]
+        });
+        let mut n_items = Vec::new();
+        let mut n_sugs = Vec::new();
+        let mut n_rel = Vec::new();
+        extract_search_json_full(&native_wxindex_val, "wxindex", &mut n_items, &mut n_sugs, &mut n_rel);
+        assert_eq!(n_items.len(), 1);
+        assert_eq!(n_items[0].item_type.as_deref(), Some("wxindex"));
+        assert_eq!(n_items[0].title, "眼泪 - 微信指数");
+        assert_eq!(n_items[0].index_value, Some(12185331));
+        assert_eq!(n_items[0].index_series, vec![13123674, 12185331]);
+        assert_eq!(n_items[0].index_timestamps, vec![1765814400, 1765900800]);
+        assert_eq!(n_items[0].index_date_label.as_deref(), Some("12月17日指数"));
+        assert_eq!(n_items[0].index_rate_sign, Some(-1));
+        assert!(n_items[0].index_day_rate.as_deref().unwrap_or("").contains("7.15%"));
+        assert_eq!(n_items[0].weapp_path.as_deref(), Some("/page/detail/detail?q=%E7%9C%BC%E6%B3%AA"));
+        assert_eq!(n_items[0].weapp_app_id.as_deref(), Some("wxc026e7662ec26a3a"));
+
+        let str_idx_val = serde_json::json!({
+            "title": "微信指数",
+            "wxindex_str": "-1,1000,1500"
+        });
+        let mut s_items = Vec::new();
+        let mut s_sugs = Vec::new();
+        let mut s_rel = Vec::new();
+        extract_search_json_full(&str_idx_val, "wxindex", &mut s_items, &mut s_sugs, &mut s_rel);
+        assert_eq!(s_items.len(), 1);
+        assert_eq!(s_items[0].index_series, vec![1000, 1500]);
+        assert_eq!(s_items[0].index_value, Some(1500));
+        assert_eq!(s_items[0].index_rate_sign, Some(1));
+
+        // Regression: top-level searchweb multi-section response with `data[*].count` must NOT
+        // fabricate a fake 12-day index card with value=1 or abort recursion into nested items.
+        let mut real_points = Vec::new();
+        let base_ts: u64 = 1763827200; // 2025-11-23 UTC+8
+        for i in 0..30u64 {
+            let val = if i == 29 { 12_482_195 } else { 10_000_000 + i * 50_000 };
+            real_points.push(serde_json::json!({
+                "timestamp": base_ts + i * 86_400,
+                "index": val
+            }));
+        }
+        let multi_section_val = serde_json::json!({
+            "ret": 0,
+            "data": [
+                { "type": 1, "count": 1, "items": [{ "title": "noise", "score": 99 }] },
+                {
+                    "type": 1058,
+                    "count": 1,
+                    "items": [{
+                        "title": "眼泪 - 微信指数",
+                        "source": {
+                            "data": real_points,
+                            "dayRate": "6.90%"
+                        }
+                    }]
+                },
+                { "type": 2, "count": 4, "items": [] },
+                { "type": 3, "count": 2, "items": [] },
+                { "type": 4, "count": 1, "items": [] },
+                { "type": 5, "count": 1, "items": [] },
+                { "type": 6, "count": 1, "items": [] },
+                { "type": 7, "count": 1, "items": [] },
+                { "type": 8, "count": 1, "items": [] },
+                { "type": 9, "count": 1, "items": [] },
+                { "type": 10, "count": 1, "items": [] },
+                { "type": 11, "count": 1, "items": [] }
+            ]
+        });
+        let mut m_items = Vec::new();
+        let mut m_sugs = Vec::new();
+        let mut m_rel = Vec::new();
+        extract_search_json_full(&multi_section_val, "wxindex", &mut m_items, &mut m_sugs, &mut m_rel);
+        assert_eq!(m_items.len(), 1);
+        assert_eq!(m_items[0].index_value, Some(12_482_195));
+        assert_eq!(m_items[0].index_series.len(), 30);
+        assert_eq!(m_items[0].index_day_rate.as_deref(), Some("6.90%"));
+
+        // Regression: H5ExtTransfer wraps `Json` string containing data[*].items[*].subItems[0] (type 1058)
+        let inner_json = serde_json::json!({
+            "data": [
+                {
+                    "type": 1,
+                    "count": 1,
+                    "items": [{
+                        "docID": "wxidx_1",
+                        "subItems": [{
+                            "type": 1058,
+                            "title": "眼泪 - 微信指数",
+                            "data": real_points
+                        }]
+                    }]
+                }
+            ]
+        })
+        .to_string();
+        let h5_wrapped = serde_json::json!({ "Json": inner_json });
+        let mut h_items = Vec::new();
+        let mut h_sugs = Vec::new();
+        let mut h_rel = Vec::new();
+        extract_search_json_full(&h5_wrapped, "wxindex", &mut h_items, &mut h_sugs, &mut h_rel);
+        assert_eq!(h_items.len(), 1);
+        assert_eq!(h_items[0].index_value, Some(12_482_195));
+        assert_eq!(h_items[0].index_series.len(), 30);
+
+        // Regression: JSON-string-encoded data array inside card source
+        let json_str_arr = serde_json::json!({
+            "title": "眼泪 - 微信指数",
+            "data": serde_json::json!(real_points).to_string()
+        });
+        let mut js_items = Vec::new();
+        let mut js_sugs = Vec::new();
+        let mut js_rel = Vec::new();
+        extract_search_json_full(&json_str_arr, "wxindex", &mut js_items, &mut js_sugs, &mut js_rel);
+        assert_eq!(js_items.len(), 1);
+        assert_eq!(js_items[0].index_value, Some(12_482_195));
+        assert_eq!(js_items[0].index_series.len(), 30);
+
+        // Regression: teach.bundle.js group_wxindex with wxindex_str
+        let group_wx = serde_json::json!({
+            "title": "眼泪",
+            "group_wxindex": [{
+                "query": "眼泪",
+                "wxindex_str": "1000000,1200000,1500000"
+            }]
+        });
+        let mut g_items = Vec::new();
+        let mut g_sugs = Vec::new();
+        let mut g_rel = Vec::new();
+        extract_search_json_full(&group_wx, "wxindex", &mut g_items, &mut g_sugs, &mut g_rel);
+        assert_eq!(g_items.len(), 1);
+        assert_eq!(g_items[0].index_value, Some(1_500_000));
+        assert_eq!(g_items[0].index_series, vec![1_000_000, 1_200_000, 1_500_000]);
 
         // TopStory WebRecommendRequest / Response & SearchRecommendFlowReq / Resp
         let wr_req = encode_web_recommend_request(0, 100202, 21, 15, "ts-1", "tss-1").unwrap();

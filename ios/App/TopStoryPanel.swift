@@ -663,6 +663,8 @@ private struct TopStoryImmersiveVideoPage: View {
 
     @State private var player: AVPlayer?
     @State private var streamLoader: FinderVideoStreamLoader?
+    @State private var isViewVisible = false
+    @State private var prepareGeneration = UUID()
     @State private var isPlaying = false
     @State private var loading = false
     @State private var errorText: String?
@@ -821,15 +823,22 @@ private struct TopStoryImmersiveVideoPage: View {
                 )
             }
         }
+        .onAppear {
+            isViewVisible = true
+        }
         .task(id: isActive) {
+            isViewVisible = true
             if isActive {
                 await prepareAndPlayIfNeeded()
             } else {
+                prepareGeneration = UUID()
                 player?.pause()
                 isPlaying = false
             }
         }
         .onDisappear {
+            isViewVisible = false
+            prepareGeneration = UUID()
             player?.pause()
             player = nil
             streamLoader?.invalidate()
@@ -839,16 +848,25 @@ private struct TopStoryImmersiveVideoPage: View {
     }
 
     private func prepareAndPlayIfNeeded() async {
+        guard isViewVisible else { return }
         if let player {
-            player.play()
-            isPlaying = true
+            if isActive {
+                player.play()
+                isPlaying = true
+            }
             return
         }
+        let generation = UUID()
+        prepareGeneration = generation
         loading = true
         errorText = nil
         streamLoader?.invalidate()
         streamLoader = nil
-        defer { loading = false }
+        defer {
+            if prepareGeneration == generation {
+                loading = false
+            }
+        }
 
         if let feed = item.finderFeed {
             guard let workspace, workspace.phase == .connected else {
@@ -863,12 +881,19 @@ private struct TopStoryImmersiveVideoPage: View {
                     decodeKey: feed.decodeKey ?? ""
                 ) {
                 case .success(let (p, loader)):
+                    guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else {
+                        p.pause()
+                        loader.invalidate()
+                        return
+                    }
                     startPlayer(p, loader: loader)
                     return
                 case .failure(let err):
+                    guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
                     firstErr = err.message
                 }
             }
+            guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
             if let oid = UInt64(feed.objectId), oid != 0 {
                 var detailParams: [String: Any] = [
                     "op": "detail",
@@ -878,7 +903,9 @@ private struct TopStoryImmersiveVideoPage: View {
                 if !feed.username.isEmpty {
                     detailParams["username"] = feed.username
                 }
-                if case .success(let detailReply) = await workspace.callMobileFeature("finder_action", params: detailParams),
+                let detailOutcome = await workspace.callMobileFeature("finder_action", params: detailParams)
+                guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
+                if case .success(let detailReply) = detailOutcome,
                    let refreshed = detailReply.finder?.feeds.first,
                    let freshUrl = refreshed.mediaUrl, !freshUrl.isEmpty {
                     switch await FinderVideoStreamLoader.prepare(
@@ -887,14 +914,21 @@ private struct TopStoryImmersiveVideoPage: View {
                         decodeKey: refreshed.decodeKey ?? ""
                     ) {
                     case .success(let (p, loader)):
+                        guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else {
+                            p.pause()
+                            loader.invalidate()
+                            return
+                        }
                         startPlayer(p, loader: loader)
                         return
                     case .failure(let err):
+                        guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
                         errorText = err.message
                         return
                     }
                 }
             }
+            guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
             if feed.mediaUrl?.isEmpty != false {
                 let raw = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let url = URL(string: raw),
@@ -907,6 +941,7 @@ private struct TopStoryImmersiveVideoPage: View {
             return
         }
 
+        guard !Task.isCancelled, isViewVisible, isActive, prepareGeneration == generation else { return }
         let raw = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: raw),
            (raw.lowercased().contains(".mp4") || raw.lowercased().contains(".m3u8")) {
@@ -917,6 +952,12 @@ private struct TopStoryImmersiveVideoPage: View {
     }
 
     private func startPlayer(_ p: AVPlayer, loader: FinderVideoStreamLoader?) {
+        guard isViewVisible else {
+            p.pause()
+            loader?.invalidate()
+            return
+        }
+        streamLoader?.invalidate()
         streamLoader = loader
         player = p
         if isActive {

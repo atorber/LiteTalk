@@ -322,6 +322,7 @@ final class MiniProgramHostPermissions {
         active = false
         state.hostConsent = nil
         state.subscriptionSnapshot = nil
+        state.permissionsLoading = false
         openedSettings = [:]
         state.showPermissionsSheet = false
         state.pendingScopeChanges.removeAll()
@@ -555,40 +556,64 @@ final class MiniProgramHostPermissions {
         state.permissionsLoading = true
         state.showPermissionsSheet = true
         openedSettings = [:]
-        let subscriptions = !fromJS || Self.object(params)?["withSubscriptions"] as? Bool == true
-        if subscriptions, !session.launchInfo.isBuiltInDemo, session.launchInfo.localWxapkgBase64 == nil {
-            let query: [String:Any] = ["with_sub_msg":true, "version":"3.17.5", "ext_flag":0]
-            let request: [String:Any] = ["api_name":"webapi_getuserallappauth", "data":query, "env":1, "operate_directly":false]
-            let receipt = await bridge(session.sessionId, "operateWXData", Self.json(["data":request]))
-            guard active, state.showPermissionsSheet else { return #"{"errMsg":"openSetting:fail cancel"}"# }
-            if let body = Self.operationBody(receipt) {
-                if body["auth_item"] is [[String:Any]] { openedSettings["authSetting"] = Self.remoteScopes(body) }
-                if let snapshot = MiniProgramSubscriptionSnapshot(body) {
-                    state.subscriptionSnapshot = snapshot
-                    openedSettings["subscriptionsSetting"] = snapshot.native
+        do {
+            defer { state.permissionsLoading = false }
+            let subscriptions = !fromJS || Self.object(params)?["withSubscriptions"] as? Bool == true
+            if subscriptions, !session.launchInfo.isBuiltInDemo, session.launchInfo.localWxapkgBase64 == nil {
+                let query: [String:Any] = ["with_sub_msg":true, "version":"3.17.5", "ext_flag":0]
+                let request: [String:Any] = ["api_name":"webapi_getuserallappauth", "data":query, "env":1, "operate_directly":false]
+                let receipt = await bridge(session.sessionId, "operateWXData", Self.json(["data":request]))
+                guard active, state.showPermissionsSheet else {
+                    openedSettings = [:]
+                    return #"{"errMsg":"openSetting:fail cancel"}"#
+                }
+                if let body = Self.operationBody(receipt) {
+                    if body["auth_item"] is [[String:Any]] { openedSettings["authSetting"] = Self.remoteScopes(body) }
+                    if let snapshot = MiniProgramSubscriptionSnapshot(body) {
+                        state.subscriptionSnapshot = snapshot
+                        openedSettings["subscriptionsSetting"] = snapshot.native
+                    }
                 }
             }
+            if openedSettings["authSetting"] == nil {
+                let result = await bridge(session.sessionId, "getSetting", params)
+                guard active, state.showPermissionsSheet else {
+                    openedSettings = [:]
+                    return #"{"errMsg":"openSetting:fail cancel"}"#
+                }
+                if result.ok, let auth = Self.object(result.resultJSON)?["authSetting"] as? [String: Bool] {
+                    openedSettings["authSetting"] = auth
+                } else { state.permissionError = "无法获取远端权限，当前仅显示本机记录。" }
+            }
         }
-        if openedSettings["authSetting"] == nil {
-            let result = await bridge(session.sessionId, "getSetting", params)
-            guard active, state.showPermissionsSheet else { return #"{"errMsg":"openSetting:fail cancel"}"# }
-            if result.ok, let auth = Self.object(result.resultJSON)?["authSetting"] as? [String: Bool] {
-                openedSettings["authSetting"] = auth
-            } else { state.permissionError = "无法获取远端权限，当前仅显示本机记录。" }
-        }
-        state.permissionsLoading = false
         state.localScopeOverrides = effective(openedSettings["authSetting"] as? [String: Bool] ?? [:])
         if !fromJS { return "" }
+        guard active, state.showPermissionsSheet else {
+            openedSettings = [:]
+            return #"{"errMsg":"openSetting:fail cancel"}"#
+        }
         return await withCheckedContinuation { settings = $0 }
     }
 
     func closeSettings() {
-        guard !state.permissionsLoading, state.pendingScopeChanges.isEmpty else { return }
+        let forcedDismiss = !state.showPermissionsSheet
+        if !forcedDismiss {
+            guard !state.permissionsLoading, state.pendingScopeChanges.isEmpty else { return }
+        }
+        let wasLoading = state.permissionsLoading
+        state.permissionsLoading = false
+        if forcedDismiss {
+            state.pendingScopeChanges.removeAll()
+        }
         state.showPermissionsSheet = false
         state.subscriptionSnapshot = nil
         defer { openedSettings = [:] }
         guard let waiter = settings else { return }
         settings = nil
+        if wasLoading || !active {
+            waiter.resume(returning: #"{"errMsg":"openSetting:fail cancel"}"#)
+            return
+        }
         // WAServiceMainContext.beforeSuccess reduces the array into the public map.
         let scopes = effective([:])
         var payload: [String: Any] = ["errMsg": "openSetting:ok"]

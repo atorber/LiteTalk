@@ -233,7 +233,6 @@ struct PiliPlusTabView: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
-                    _ = url.startAccessingSecurityScopedResource()
                     localVideoItem = PiliIdentifiedURL(url: url)
                 }
             }
@@ -321,7 +320,12 @@ struct PiliPlusTabView: View {
             .task(id: settings.snapshot.dynamicPollMinutes) {
                 while !Task.isCancelled {
                     let mins = max(1, settings.snapshot.dynamicPollMinutes)
-                    try? await Task.sleep(for: .seconds(mins * 60))
+                    do {
+                        try await Task.sleep(for: .seconds(mins * 60))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                     if settings.snapshot.checkDynamicUnread, await PiliPlusAPIClient.shared.isLoggedIn() {
                         dynamicUnreadCount = await PiliPlusAPIClient.shared.fetchDynamicUnreadCount()
                     }

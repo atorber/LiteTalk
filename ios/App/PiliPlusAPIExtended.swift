@@ -1412,23 +1412,20 @@ extension PiliPlusAPIClient {
         topicID: Int? = nil,
         repostDynID: String? = nil
     ) async throws {
-        var reqBody: [String: Any] = [
-            "dyn_req": [
-                "content": [
-                    "contents": [
-                        [
-                            "raw_text": content,
-                            "type": 1,
-                            "biz_id": "",
-                        ]
+        var dynReq: [String: Any] = [
+            "content": [
+                "contents": [
+                    [
+                        "raw_text": content,
+                        "type": 1,
+                        "biz_id": "",
                     ]
-                ],
-                "scene": repostDynID != nil ? 4 : (uploadedImages.isEmpty ? 1 : 2),
-                "upload_id": "\(credentials.dedeUserID)_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999))",
-                "meta": ["app_meta": ["from": "create.dynamic.web", "mobi_app": "web"]],
-            ] as [String: Any]
+                ]
+            ],
+            "scene": repostDynID != nil ? 4 : (uploadedImages.isEmpty ? 1 : 2),
+            "upload_id": "\(credentials.dedeUserID)_\(Int(Date().timeIntervalSince1970))_\(Int.random(in: 100...999))",
+            "meta": ["app_meta": ["from": "create.dynamic.web", "mobi_app": "web"]],
         ]
-        var dynReq = reqBody["dyn_req"] as! [String: Any]
         if let topicID, topicID > 0 {
             dynReq["topic"] = ["id": topicID]
         }
@@ -1442,10 +1439,10 @@ extension PiliPlusAPIClient {
                 ] as [String: Any]
             }
         }
+        var reqBody: [String: Any] = ["dyn_req": dynReq]
         if let repostDynID, !repostDynID.isEmpty {
             reqBody["web_repost_src"] = ["dyn_id_str": repostDynID]
         }
-        reqBody["dyn_req"] = dynReq
         _ = try await postJSON("https://api.bilibili.com/x/dynamic/feed/create/dyn", body: reqBody, requireLogin: true)
     }
 

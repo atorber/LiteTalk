@@ -1064,42 +1064,120 @@ struct QRScannerCameraPreview: UIViewControllerRepresentable {
         }
     }
 
-    final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
-        var onDetect: ((String) -> Void)?
-        var onCaptureFrame: ((UIImage) -> Void)?
-        var lastCaptureTrigger = 0
-        private let session = AVCaptureSession()
-        private var previewLayer: AVCaptureVideoPreviewLayer?
-        private let ciContext = CIContext()
-        private var latestPixelBuffer: CVPixelBuffer?
+    static func dismantleUIViewController(_ uiViewController: ScannerVC, coordinator: ()) {
+        uiViewController.teardownSession()
+    }
 
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .black
+    private final class CapturePipeline: @unchecked Sendable {
+        let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "xiaomei.qr.session", qos: .userInitiated)
+        private let frameQueue = DispatchQueue(label: "xiaomei.qr.video.frame", qos: .userInitiated)
+        private var configured = false
+        private var wantsRunning = false
+
+        func prepare(delegate: AVCaptureMetadataOutputObjectsDelegate & AVCaptureVideoDataOutputSampleBufferDelegate) {
+            sessionQueue.async { [weak delegate] in
+                guard let delegate else { return }
+                self.configureIfNeeded(delegate: delegate)
+            }
+        }
+
+        private func configureIfNeeded(
+            delegate: AVCaptureMetadataOutputObjectsDelegate & AVCaptureVideoDataOutputSampleBufferDelegate
+        ) {
+            guard !configured else { return }
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device),
                   session.canAddInput(input) else { return }
+            session.beginConfiguration()
             session.addInput(input)
             let output = AVCaptureMetadataOutput()
             if session.canAddOutput(output) {
                 session.addOutput(output)
-                output.setMetadataObjectsDelegate(self, queue: .main)
-                output.metadataObjectTypes = [.qr, .ean13, .code128]
+                output.setMetadataObjectsDelegate(delegate, queue: .main)
+                let supported: [AVMetadataObject.ObjectType] = [.qr, .ean13, .code128]
+                output.metadataObjectTypes = supported.filter(output.availableMetadataObjectTypes.contains)
             }
             let videoOutput = AVCaptureVideoDataOutput()
             videoOutput.alwaysDiscardsLateVideoFrames = true
-            videoOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "xiaomei.qr.video.frame", qos: .userInitiated))
+            videoOutput.setSampleBufferDelegate(delegate, queue: frameQueue)
             if session.canAddOutput(videoOutput) {
                 session.addOutput(videoOutput)
             }
-            let layer = AVCaptureVideoPreviewLayer(session: session)
+            session.commitConfiguration()
+            configured = true
+            if wantsRunning && !session.isRunning {
+                session.startRunning()
+            }
+        }
+
+        func start(delegate: AVCaptureMetadataOutputObjectsDelegate & AVCaptureVideoDataOutputSampleBufferDelegate) {
+            sessionQueue.async { [weak delegate] in
+                self.wantsRunning = true
+                if let delegate {
+                    self.configureIfNeeded(delegate: delegate)
+                }
+                if self.configured && !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                if !self.wantsRunning && self.session.isRunning {
+                    self.session.stopRunning()
+                }
+            }
+        }
+
+        func stop() {
+            sessionQueue.async {
+                self.wantsRunning = false
+                if let device = AVCaptureDevice.default(for: .video), device.hasTorch, device.torchMode != .off {
+                    try? device.lockForConfiguration()
+                    device.torchMode = .off
+                    device.unlockForConfiguration()
+                }
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+            }
+        }
+
+        func setTorch(_ on: Bool) {
+            sessionQueue.async {
+                guard self.wantsRunning || !on,
+                      let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
+                let target: AVCaptureDevice.TorchMode = on ? .on : .off
+                guard device.torchMode != target else { return }
+                try? device.lockForConfiguration()
+                device.torchMode = target
+                device.unlockForConfiguration()
+            }
+        }
+    }
+
+    final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
+        var onDetect: ((String) -> Void)?
+        var onCaptureFrame: ((UIImage) -> Void)?
+        var lastCaptureTrigger = 0
+        private let pipeline = CapturePipeline()
+        private var previewLayer: AVCaptureVideoPreviewLayer?
+        private let ciContext = CIContext()
+        private var latestPixelBuffer: CVPixelBuffer?
+        private var isViewVisible = false
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .black
+            let layer = AVCaptureVideoPreviewLayer(session: pipeline.session)
             layer.videoGravity = .resizeAspectFill
             layer.frame = view.bounds
             view.layer.addSublayer(layer)
             previewLayer = layer
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.session.startRunning()
-            }
+            pipeline.prepare(delegate: self)
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            isViewVisible = true
+            pipeline.start(delegate: self)
         }
 
         override func viewDidLayoutSubviews() {
@@ -1109,18 +1187,18 @@ struct QRScannerCameraPreview: UIViewControllerRepresentable {
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            if session.isRunning {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.session.stopRunning()
-                }
-            }
+            teardownSession()
+        }
+
+        func teardownSession() {
+            isViewVisible = false
+            latestPixelBuffer = nil
+            pipeline.stop()
         }
 
         func setTorch(_ on: Bool) {
-            guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-            try? device.lockForConfiguration()
-            device.torchMode = on ? .on : .off
-            device.unlockForConfiguration()
+            guard isViewVisible || !on else { return }
+            pipeline.setTorch(on)
         }
 
         func captureCurrentFrame() {
@@ -1130,18 +1208,22 @@ struct QRScannerCameraPreview: UIViewControllerRepresentable {
             onCaptureFrame?(UIImage(cgImage: cg))
         }
 
-        func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
             if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 DispatchQueue.main.async { [weak self] in
-                    self?.latestPixelBuffer = pb
+                    guard let self, self.isViewVisible else { return }
+                    self.latestPixelBuffer = pb
                 }
             }
         }
 
-        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
-            guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let val = obj.stringValue, !val.isEmpty else { return }
-            onDetect?(val)
+        nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+            let detected = (metadataObjects.first as? AVMetadataMachineReadableCodeObject)?.stringValue
+            guard let val = detected, !val.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isViewVisible else { return }
+                self.onDetect?(val)
+            }
         }
     }
 }
@@ -1200,40 +1282,39 @@ struct WeChatWebViewerSheet: View {
                 },
                 onOpenOfficialAccount: { [weak workspace] username in
                     TopSheetPresenter.present(
-                        NavigationStack {
-                            OfficialAccountProfileView(
-                                bizUsername: username,
-                                displayTitle: workspace?.inbox?.snapshot.directory?.contacts[username]?.displayName ?? username,
-                                workspace: workspace,
-                                store: workspace?.inbox
-                            )
-                            .toolbar {
-                                ToolbarItem(placement: .cancellationAction) {
-                                    Button(AppLanguage.text("关闭")) {
-                                        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
-                                           var top = scene.windows.first(where: \.isKeyWindow)?.rootViewController {
-                                            while let next = top.presentedViewController { top = next }
-                                            top.dismiss(animated: true)
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        HostOfficialAccountSheet(username: username, workspace: workspace)
                     )
                 },
                 onScanQRCode: { [weak workspace] in
-                    await withCheckedContinuation { continuation in
-                        var resolved = false
-                        func finish(_ value: String?) {
-                            guard !resolved else { return }
-                            resolved = true
-                            continuation.resume(returning: value)
+                    final class ScanContinuationBox: @unchecked Sendable {
+                        private let lock = NSLock()
+                        private var continuation: CheckedContinuation<String?, Never>?
+
+                        init(_ continuation: CheckedContinuation<String?, Never>) {
+                            self.continuation = continuation
                         }
+
+                        func resolve(_ value: String?) {
+                            lock.lock()
+                            let pending = continuation
+                            continuation = nil
+                            lock.unlock()
+                            pending?.resume(returning: value)
+                        }
+
+                        deinit {
+                            resolve(nil)
+                        }
+                    }
+
+                    return await withCheckedContinuation { continuation in
+                        let box = ScanContinuationBox(continuation)
                         TopSheetPresenter.present(
                             UniversalQRScannerSheet(workspace: workspace, store: workspace?.inbox) { raw in
-                                finish(raw)
+                                box.resolve(raw)
                             }
-                            .onDisappear { finish(nil) }
+                            .onDisappear { box.resolve(nil) },
+                            onFailure: { box.resolve(nil) }
                         )
                     }
                 },
@@ -1543,9 +1624,8 @@ private struct WebImageForwardPickerSheet: View {
         guard !sending else { return }
         sending = true
         defer { sending = false }
-        guard let data = try? await URLSession.shared.data(from: imageURL).0,
-              let uiImage = UIImage(data: data),
-              let jpeg = uiImage.jpegData(compressionQuality: 0.92),
+        guard let data = await BoundedRemoteImageFetcher.fetchData(from: imageURL, maxBytes: 15 * 1024 * 1024),
+              let jpeg = BoundedRemoteImageFetcher.encodeDownsampledJPEG(from: data, maxPixelSize: 2560, quality: 0.90),
               let picture = OutgoingPicture(jpeg: jpeg) else {
             statusMessage = AppLanguage.text("图片下载或编码失败")
             return

@@ -371,7 +371,7 @@ impl Camera {
         };
         if state
             .last_ms
-            .is_some_and(|last| now.saturating_sub(last) < 52)
+            .is_some_and(|last| now.saturating_sub(last) < 33)
         {
             state.needs_idr = true;
             self.force_keyframe.store(true, Ordering::Release);
@@ -383,8 +383,8 @@ impl Camera {
                 generation,
                 codec: self.codec,
                 timestamp_ms: now,
-                fps: 15,
-                kbps: 350,
+                fps: 24,
+                kbps: 1100,
                 annexb: bytes.to_vec(),
             })
             .is_err()

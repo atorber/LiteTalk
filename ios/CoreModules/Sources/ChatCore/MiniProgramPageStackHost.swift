@@ -122,6 +122,10 @@ final class MiniProgramCompanyLogo: NSObject, WKScriptMessageHandlerWithReply {
         client = MiniProgramMutongAssets.anonymousClient()
     }
 
+    deinit {
+        client.invalidateAndCancel()
+    }
+
     func stop() {
         view = nil
         client.invalidateAndCancel()

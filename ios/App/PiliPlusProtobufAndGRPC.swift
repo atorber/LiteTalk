@@ -69,6 +69,9 @@ struct PiliProtobufReader {
         while offset < bytes.count && shift < 64 {
             let b = bytes[offset]
             offset += 1
+            if shift == 63 && b > 0x01 {
+                return nil
+            }
             result |= UInt64(b & 0x7F) << shift
             if (b & 0x80) == 0 {
                 return result
@@ -79,14 +82,19 @@ struct PiliProtobufReader {
     }
 
     mutating func readTag() -> (field: Int, wireType: Int)? {
-        guard let raw = readVarint(), raw != 0 else { return nil }
-        return (Int(raw >> 3), Int(raw & 0x7))
+        guard let raw = readVarint(),
+              raw <= UInt64(UInt32.max),
+              let field = Int(exactly: raw >> 3),
+              field > 0,
+              field <= 0x1FFF_FFFF else { return nil }
+        return (field, Int(raw & 0x7))
     }
 
     mutating func readLengthDelimited() -> Data? {
-        guard let len = readVarint() else { return nil }
-        let count = Int(len)
-        guard count >= 0, offset + count <= bytes.count else { return nil }
+        guard let len = readVarint(),
+              let count = Int(exactly: len),
+              count >= 0,
+              count <= bytes.count - offset else { return nil }
         let sub = Data(bytes[offset..<(offset + count)])
         offset += count
         return sub
@@ -97,13 +105,13 @@ struct PiliProtobufReader {
         case 0:
             return readVarint() != nil
         case 1:
-            guard offset + 8 <= bytes.count else { return false }
+            guard bytes.count - offset >= 8 else { return false }
             offset += 8
             return true
         case 2:
             return readLengthDelimited() != nil
         case 5:
-            guard offset + 4 <= bytes.count else { return false }
+            guard bytes.count - offset >= 4 else { return false }
             offset += 4
             return true
         default:
@@ -115,6 +123,8 @@ struct PiliProtobufReader {
 // MARK: - gRPC Transport & Danmaku Protobuf Decoder
 
 extension PiliPlusAPIClient {
+    private static let maxGRPCDecompressedBytes = 32 * 1024 * 1024
+
     func postGRPC(path: String, message: Data) async throws -> Data {
         await ensureBuvidIfNeeded()
         guard let url = URL(string: "https://grpc.biliapi.net" + path) else {
@@ -190,12 +200,13 @@ extension PiliPlusAPIClient {
         guard rawData.count >= 5 else { throw PiliAPIError.decodeFailed }
         let compressed = rawData[0] == 1
         let len = (UInt32(rawData[1]) << 24) | (UInt32(rawData[2]) << 16) | (UInt32(rawData[3]) << 8) | UInt32(rawData[4])
-        let end = min(rawData.count, 5 + Int(len))
-        let payload = rawData.subdata(in: 5..<end)
+        let clampedLen = min(rawData.count - 5, Int(len))
+        let payload = rawData.subdata(in: 5..<(5 + clampedLen))
         if compressed {
-            if let inflated = Self.gunzipOrZlibDecompress(payload) {
-                return inflated
+            guard let inflated = Self.gunzipOrZlibDecompress(payload) else {
+                throw PiliAPIError.decodeFailed
             }
+            return inflated
         }
         return payload
     }
@@ -207,43 +218,65 @@ extension PiliPlusAPIClient {
         if data.count >= 10, data[0] == 0x1F, data[1] == 0x8B, data[2] == 0x08 {
             let flg = data[3]
             var idx = 10
-            if (flg & 0x04) != 0, idx + 2 <= data.count {
+            if (flg & 0x04) != 0 {
+                guard idx + 2 <= data.count else { return nil }
                 let xlen = Int(data[idx]) | (Int(data[idx + 1]) << 8)
+                guard xlen >= 0, idx + 2 <= data.count - xlen else { return nil }
                 idx += 2 + xlen
             }
             if (flg & 0x08) != 0 {
                 while idx < data.count && data[idx] != 0 { idx += 1 }
+                guard idx < data.count else { return nil }
                 idx += 1
             }
             if (flg & 0x10) != 0 {
                 while idx < data.count && data[idx] != 0 { idx += 1 }
+                guard idx < data.count else { return nil }
                 idx += 1
             }
             if (flg & 0x02) != 0 {
+                guard idx + 2 <= data.count else { return nil }
                 idx += 2
             }
-            if idx < data.count - 8 {
+            guard idx <= data.count else { return nil }
+            if data.count - idx > 8 {
                 deflateSlice = data.subdata(in: idx..<(data.count - 8))
             } else if idx < data.count {
                 deflateSlice = data.subdata(in: idx..<data.count)
+            } else {
+                return Data()
             }
         } else if data.count > 2, data[0] == 0x78 {
             // zlib wrapper
             deflateSlice = data.subdata(in: 2..<data.count)
         }
 
-        let dstCap = max(65_536, deflateSlice.count * 12)
-        var out = Data(count: dstCap)
-        let decoded = deflateSlice.withUnsafeBytes { srcBuf -> Int in
-            guard let srcPtr = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return out.withUnsafeMutableBytes { dstBuf -> Int in
-                guard let dstPtr = dstBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(dstPtr, dstCap, srcPtr, deflateSlice.count, nil, COMPRESSION_ZLIB)
+        guard !deflateSlice.isEmpty else { return Data() }
+        guard deflateSlice.count <= maxGRPCDecompressedBytes else { return nil }
+
+        var dstCap = min(
+            maxGRPCDecompressedBytes,
+            max(65_536, min(deflateSlice.count, 2 * 1024 * 1024) * 8)
+        )
+        while true {
+            var out = Data(count: dstCap)
+            let decoded = deflateSlice.withUnsafeBytes { srcBuf -> Int in
+                guard let srcPtr = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return out.withUnsafeMutableBytes { dstBuf -> Int in
+                    guard let dstPtr = dstBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(dstPtr, dstCap, srcPtr, deflateSlice.count, nil, COMPRESSION_ZLIB)
+                }
             }
+            guard decoded > 0 else { return nil }
+            if decoded < dstCap {
+                out.count = decoded
+                return out
+            }
+            if dstCap >= maxGRPCDecompressedBytes {
+                return nil
+            }
+            dstCap = min(maxGRPCDecompressedBytes, dstCap * 2)
         }
-        guard decoded > 0 else { return nil }
-        out.count = decoded
-        return out
     }
 
     // MARK: - Multi-Segment Protobuf Danmaku (/x/v2/dm/web/seg.so)

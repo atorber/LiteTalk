@@ -118,6 +118,102 @@ pub(crate) struct CallRow {
     pub unread: bool,
 }
 
+fn map_call_wording_type(code: u64) -> Option<&'static str> {
+    match code {
+        0x0 | 0x1000 => Some("not_connected"),
+        0x1100 => Some("unsupported_by_peer"),
+        0x1200 => Some("canceled"),
+        0x1201 => Some("canceled_by_peer"),
+        0x1300 => Some("declined"),
+        0x1301 => Some("declined_by_peer"),
+        0x1400 => Some("busy"),
+        0x1401 => Some("busy_peer"),
+        0x1500 => Some("not_answered"),
+        0x1501 => Some("not_answered_by_peer"),
+        0x1600 | 0x3001 => Some("answered_elsewhere"),
+        0x2000 | 0x2001 => Some("ended"),
+        0x3000 => Some("declined_elsewhere"),
+        0x10000 => Some("connected"),
+        _ => None,
+    }
+}
+
+fn parse_call_mmss_duration(raw: &str) -> Option<u32> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins = m.parse::<u32>().ok()?;
+            let secs = s.parse::<u32>().ok().filter(|&x| x < 60)?;
+            let total = mins.saturating_mul(60).saturating_add(secs);
+            (total > 0).then_some(total)
+        }
+        [h, m, s] => {
+            let hrs = h.parse::<u32>().ok()?;
+            let mins = m.parse::<u32>().ok().filter(|&x| x < 60)?;
+            let secs = s.parse::<u32>().ok().filter(|&x| x < 60)?;
+            let total = hrs
+                .saturating_mul(3600)
+                .saturating_add(mins.saturating_mul(60))
+                .saturating_add(secs);
+            (total > 0).then_some(total)
+        }
+        _ => None,
+    }
+}
+
+fn infer_call_outcome_and_duration(detail: &str, outgoing: bool) -> (Option<&'static str>, Option<u32>) {
+    let trimmed = detail.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("通话时长")
+        .or_else(|| trimmed.strip_prefix("Duration"))
+        .or_else(|| trimmed.strip_prefix("Call duration"))
+    {
+        if let Some(secs) = parse_call_mmss_duration(rest) {
+            return (Some("connected"), Some(secs));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let outcome = match trimmed {
+        "对方已挂断" => Some("ended"),
+        "通话中断" => Some("interrupted"),
+        "通话已结束" | "语音通话已经结束" | "视频通话已经结束" => Some("ended"),
+        "对方已取消" => Some("canceled_by_peer"),
+        "已取消" => Some(if outgoing { "canceled" } else { "canceled_by_peer" }),
+        "对方已拒绝" => Some("declined_by_peer"),
+        "已拒绝" => Some(if outgoing { "declined_by_peer" } else { "declined" }),
+        "对方无应答" => Some("not_answered_by_peer"),
+        "未接听" | "暂未接通" => Some(if outgoing { "not_answered_by_peer" } else { "not_answered" }),
+        "对方忙线中" => Some("busy_peer"),
+        "忙线未接听" => Some("busy"),
+        "已在其他设备接听" => Some("answered_elsewhere"),
+        "已在其他设备拒绝" => Some("declined_elsewhere"),
+        "对方不支持" => Some("unsupported_by_peer"),
+        _ => match lower.as_str() {
+            "call canceled by other user" | "canceled by other user" => Some("canceled_by_peer"),
+            "canceled" | "cancelled" => Some(if outgoing { "canceled" } else { "canceled_by_peer" }),
+            "declined by other user" | "call declined by other user" => Some("declined_by_peer"),
+            "declined" => Some(if outgoing { "declined_by_peer" } else { "declined" }),
+            "not answered" | "no answer" => Some(if outgoing { "not_answered_by_peer" } else { "not_answered" }),
+            "busy" => Some(if outgoing { "busy_peer" } else { "busy" }),
+            "call ended" => Some("ended"),
+            "answered on another device" => Some("answered_elsewhere"),
+            "declined on another device" => Some("declined_elsewhere"),
+            _ => None,
+        },
+    };
+    (outcome, None)
+}
+
+fn strip_xml_prolog_local(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<?xml") {
+        if let Some(end) = rest.find("?>") {
+            return rest[end + 2..].trim_start();
+        }
+    }
+    trimmed
+}
+
 pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRow> {
     use serde_json::json;
     use wechat_protocol::protobuf as p;
@@ -132,7 +228,26 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
     {
         return None;
     }
-    let doc = message_xml(message, account)?;
+    let wrapped_fallback: Option<String>;
+    let doc = if let Some(d) = message_xml(message, account) {
+        d
+    } else {
+        let raw = message.content_text.as_deref()?;
+        let body = if !message.outgoing && group(&message.from) && message.from == message.peer && message.to == account {
+            raw.split_once(":\n").map(|(_, rest)| rest).unwrap_or(raw)
+        } else {
+            raw
+        };
+        let stripped = strip_xml_prolog_local(body);
+        if !(stripped.starts_with("<voipinvitemsg")
+            || stripped.starts_with("<voipextinfo")
+            || stripped.starts_with("<voiplocalinfo"))
+        {
+            return None;
+        }
+        wrapped_fallback = Some(format!("<_voip_root>{stripped}</_voip_root>"));
+        bounded_xml(wrapped_fallback.as_deref()?)?
+    };
     let root = doc.root_element();
     if root.tag_name().namespace().is_some() {
         return None;
@@ -140,17 +255,34 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
     let mut display = json!({"detail":null});
     let mut timestamp = message.created_at;
     let mut unread = false;
-    let bubble = match root.tag_name().name() {
+    let (bubble, voip_local) = match root.tag_name().name() {
         "voipmsg" if root.attribute("type") == Some("VoIPBubbleMsg") => {
-            child(root, "VoIPBubbleMsg")?
+            (child(root, "VoIPBubbleMsg")?, None)
         }
-        "voipmsg" => child(root, "voipbubblemsg").or_else(|| child(root, "VoIPBubbleMsg"))?,
-        "voipbubblemsg" | "VoIPBubbleMsg" | "msg" | "voipinvitemsg" => root,
+        "voipmsg" => (
+            child(root, "voipbubblemsg").or_else(|| child(root, "VoIPBubbleMsg"))?,
+            None,
+        ),
+        "msg" if child(root, "voipmsg").is_some() => {
+            let vm = child(root, "voipmsg")?;
+            (
+                child(vm, "VoIPBubbleMsg").or_else(|| child(vm, "voipbubblemsg"))?,
+                None,
+            )
+        }
+        "msg" if child(root, "VoIPBubbleMsg").is_some() => (child(root, "VoIPBubbleMsg")?, None),
+        "msg" | "_voip_root" if child(root, "voipinvitemsg").is_some() || child(root, "voiplocalinfo").is_some() => {
+            let inv = child(root, "voipinvitemsg");
+            let loc = child(root, "voiplocalinfo");
+            (inv.or(loc)?, loc)
+        }
+        "voipbubblemsg" | "VoIPBubbleMsg" | "msg" | "voipinvitemsg" => (root, None),
+        "voiplocalinfo" => (root, Some(root)),
         _ => return None,
     };
     let legacy = bubble.has_tag_name("voipinvitemsg");
-    let numeric = |key| {
-        let text = field(bubble, key)?;
+    let numeric_on = |node: Node<'_, '_>, key: &str| {
+        let text = field(node, key)?;
         let text = text.trim();
         if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
             u64::from_str_radix(hex, 16).ok()
@@ -158,6 +290,7 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
             text.parse::<u64>().ok()
         }
     };
+    let numeric = |key| numeric_on(bubble, key);
     let room = numeric("roomid").filter(|v| *v > 0);
     let invite = if numeric("business") == Some(1) {
         numeric("inviteid64")
@@ -165,7 +298,7 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
         numeric("inviteid").filter(|v| u32::try_from(*v).is_ok())
     }
     .filter(|v| *v > 0);
-    if legacy {
+    if legacy && voip_local.is_none() {
         let now = crate::call_notifications::unix_seconds()?;
         if room.is_none() || now.saturating_sub(u64::from(message.created_at)) < 61 {
             return None;
@@ -200,7 +333,7 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
         {
             timestamp = created;
         }
-        let missed = !message.outgoing && (legacy || numeric("red_dot").is_some_and(|v| v != 0));
+        let missed = !message.outgoing && ((legacy && voip_local.is_none()) || numeric("red_dot").is_some_and(|v| v != 0));
         display["missed"] = json!(missed);
         let allow =
             p::decode(&message.raw)
@@ -212,18 +345,47 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<CallRo
                 });
         unread = missed && allow;
     }
-    let detail = if legacy {
+    let detail_raw = if let Some(loc) = voip_local {
+        child(loc, "display_content")
+            .and_then(leaf)
+            .or_else(|| child(loc, "diaplay_content").and_then(leaf))
+    } else if legacy {
         None
     } else {
         child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble))
     };
-    display["detail"] = json!(detail.and_then(|text| {
+    let clean_detail = detail_raw.and_then(|text| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) && !has_notice_url(&text) &&
             !text.chars().any(|c| c.is_control() || matches!(
                 c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             ))).then_some(text)
-    }));
+    });
+    let wording_outcome = voip_local
+        .and_then(|loc| numeric_on(loc, "wording_type"))
+        .or_else(|| numeric("wording_type"))
+        .and_then(map_call_wording_type);
+    let xml_duration = voip_local
+        .and_then(|loc| numeric_on(loc, "duration"))
+        .or_else(|| numeric("duration"))
+        .and_then(|d| u32::try_from(d).ok())
+        .filter(|&d| d > 0);
+    let (inferred_outcome, inferred_duration) = clean_detail
+        .as_deref()
+        .map(|d| infer_call_outcome_and_duration(d, message.outgoing))
+        .unwrap_or((None, None));
+    let duration_secs = xml_duration.or(inferred_duration);
+    let mut outcome = wording_outcome.or(inferred_outcome);
+    if duration_secs.is_some() && outcome == Some("interrupted") {
+        outcome = Some("connected");
+    }
+    display["detail"] = json!(clean_detail);
+    if let Some(outcome) = outcome {
+        display["outcome"] = json!(outcome);
+    }
+    if let Some(duration_secs) = duration_secs {
+        display["durationSeconds"] = json!(duration_secs);
+    }
     Some(CallRow {
         display,
         timestamp,
@@ -654,10 +816,54 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
         "text": clipped,
         "truncated": text.zip(clipped).is_some_and(|(full, shown)| full.len() > shown.len()),
     });
+    if label == "text" {
+        if let Some(partial) = parse_partial_quote_from_reference(reference) {
+            if let Some(resolved) = partial.resolve(&content) {
+                view["partialText"] = serde_json::json!(resolved.text);
+                view["partialTruncatedBefore"] = serde_json::json!(resolved.truncated_before);
+                view["partialTruncatedAfter"] = serde_json::json!(resolved.truncated_after);
+            }
+        }
+    }
     if let Some(link) = link {
         view["link"] = link;
     }
     Some(view)
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_partial_quote_from_reference(
+    reference: Node<'_, '_>,
+) -> Option<wechat_protocol::quote_send::PartialQuoteText> {
+    let node = child(reference, "partialtext")?;
+    let start = field(node, "start")?;
+    let end = field(node, "end")?;
+    let start_index = field(node, "startindex")?;
+    let end_index = field(node, "endindex")?;
+    let quote_md5 = field(node, "quotemd5")?;
+    let xml = format!(
+        "<partialtext><start>{}</start><end>{}</end><startindex>{}</startindex><endindex>{}</endindex><quotemd5>{}</quotemd5></partialtext>",
+        escape_xml_text(&start),
+        escape_xml_text(&end),
+        escape_xml_text(&start_index),
+        escape_xml_text(&end_index),
+        escape_xml_text(&quote_md5),
+    );
+    wechat_protocol::quote_send::PartialQuoteText::parse_xml(&xml)
 }
 
 /// Hand the complete, already scoped document to the upstream reader.

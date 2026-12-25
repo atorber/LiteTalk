@@ -434,8 +434,12 @@ public final class MiniProgramHardwareBridge: NSObject {
                 if !udp {
                     let timeout = max(500,min(60_000,params["timeout"] as? Int ?? 15_000))
                     Task { @MainActor [weak self,weak connection] in
-                        try? await Task.sleep(for:.milliseconds(timeout))
-                        guard let self,let connection,self.live(connection,id:id,udp:false),!self.readyTCP.contains(id) else { return }
+                        do {
+                            try await Task.sleep(for:.milliseconds(timeout))
+                        } catch {
+                            return
+                        }
+                        guard !Task.isCancelled,let self,let connection,self.live(connection,id:id,udp:false),!self.readyTCP.contains(id) else { return }
                         self.socketEvent("Error",id:id,udp:false,detail:["errMsg":"connection timeout"])
                         self.close(id,udp:false)
                     }

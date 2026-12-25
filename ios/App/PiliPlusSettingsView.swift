@@ -20,6 +20,8 @@ struct PiliPlusSettingsView: View {
     @State private var statusBanner: String?
     @State private var showJSONImporter = false
     @State private var exportedJSONURL: PiliIdentifiedURL?
+    @State private var pendingCleanupConfigURL: URL?
+    @State private var sessionReloadDebounceTask: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -54,8 +56,22 @@ struct PiliPlusSettingsView: View {
         .sheet(isPresented: $showGroupManager) {
             PiliQuickShareGroupManagerSheet(store: store, workspace: workspace)
         }
-        .sheet(item: $exportedJSONURL) { item in
+        .sheet(item: $exportedJSONURL, onDismiss: {
+            Self.cleanupExportedConfigTempFile(pendingCleanupConfigURL)
+            pendingCleanupConfigURL = nil
+        }) { item in
             PiliActivityShareSheet(items: [item.url])
+        }
+        .onDisappear {
+            if sessionReloadDebounceTask != nil {
+                sessionReloadDebounceTask?.cancel()
+                sessionReloadDebounceTask = nil
+                Task { await PiliPlusAPIClient.shared.reloadNetworkSession() }
+            }
+            if exportedJSONURL == nil, let pendingCleanupConfigURL {
+                Self.cleanupExportedConfigTempFile(pendingCleanupConfigURL)
+                self.pendingCleanupConfigURL = nil
+            }
         }
         .fileImporter(
             isPresented: $showJSONImporter,
@@ -65,7 +81,14 @@ struct PiliPlusSettingsView: View {
             if case .success(let urls) = result, let url = urls.first {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
+                let maxConfigBytes = 4 * 1024 * 1024
+                if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                   fileSize > maxConfigBytes {
+                    toast("配置文件过大（超过 4 MB 上限）")
+                    return
+                }
+                if let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                   data.count <= maxConfigBytes {
                     do {
                         try settings.importJSONData(data)
                         toast("已从本地 JSON 导入配置")
@@ -85,6 +108,20 @@ struct PiliPlusSettingsView: View {
                     .background(.black.opacity(0.82), in: Capsule())
                     .padding(.bottom, 16)
             }
+        }
+    }
+
+    private func scheduleNetworkSessionReload() {
+        sessionReloadDebounceTask?.cancel()
+        sessionReloadDebounceTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            sessionReloadDebounceTask = nil
+            await PiliPlusAPIClient.shared.reloadNetworkSession()
         }
     }
 
@@ -615,12 +652,12 @@ struct PiliPlusSettingsView: View {
             Stepper("最大本地缓存上限：\(settings.snapshot.maxCacheSizeMB) MB", value: $settings.snapshot.maxCacheSizeMB, in: 256...8192, step: 256)
             Stepper("网络请求超时：\(settings.snapshot.networkTimeoutSeconds) 秒", value: $settings.snapshot.networkTimeoutSeconds, in: 5...60, step: 1)
                 .onChange(of: settings.snapshot.networkTimeoutSeconds) { _, _ in
-                    Task { await PiliPlusAPIClient.shared.reloadNetworkSession() }
+                    scheduleNetworkSessionReload()
                 }
             TextField("HTTP 代理地址 (host:port，留空直连)", text: $settings.snapshot.customProxyHostPort)
                 .textInputAutocapitalization(.never)
                 .onChange(of: settings.snapshot.customProxyHostPort) { _, _ in
-                    Task { await PiliPlusAPIClient.shared.reloadNetworkSession() }
+                    scheduleNetworkSessionReload()
                 }
             Stepper("弱网自动重试次数：\(settings.snapshot.networkRetryCount) 次", value: $settings.snapshot.networkRetryCount, in: 0...5, step: 1)
             Stepper("弱网重试间隔：\(String(format: "%.1fs", settings.snapshot.networkRetryDelaySeconds))", value: $settings.snapshot.networkRetryDelaySeconds, in: 0.5...5.0, step: 0.5)
@@ -630,8 +667,13 @@ struct PiliPlusSettingsView: View {
             Toggle("启动时自动检查上游 Release 更新", isOn: $settings.snapshot.autoCheckUpstreamUpdate)
             Button("导出本地 JSON 配置备份") {
                 if let data = try? settings.exportJSONData() {
-                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("PiliPlus_Config.json")
-                    try? data.write(to: url, options: .atomic)
+                    Self.cleanupExportedConfigTempFile(pendingCleanupConfigURL)
+                    let legacyURL = FileManager.default.temporaryDirectory.appendingPathComponent("PiliPlus_Config.json")
+                    Self.cleanupExportedConfigTempFile(legacyURL)
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("PiliPlus_Config_\(UUID().uuidString.prefix(8)).json")
+                    try? data.write(to: url, options: [.atomic, .completeFileProtection])
+                    pendingCleanupConfigURL = url
                     exportedJSONURL = PiliIdentifiedURL(url: url)
                 }
             }
@@ -669,6 +711,17 @@ struct PiliPlusSettingsView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
             if statusBanner == msg { statusBanner = nil }
         }
+    }
+
+    private static func cleanupExportedConfigTempFile(_ url: URL?) {
+        guard let url, url.isFileURL else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : (tmpRoot + "/")
+        guard targetPath.hasPrefix(prefix),
+              url.lastPathComponent.hasPrefix("PiliPlus_Config") else { return }
+        try? fm.removeItem(atPath: targetPath)
     }
 }
 

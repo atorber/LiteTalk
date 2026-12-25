@@ -37,8 +37,16 @@ pub(crate) fn package_digest_matches(bytes: &[u8], expected: Option<&str>) -> bo
 /// or return plaintext `.wxapkg` bytes unchanged if it already starts with `0xBE`.
 pub fn decrypt_wxapkg_if_needed(raw: &[u8], app_id: &str) -> Result<Vec<u8>> {
     if raw.first() == Some(&0xBE) {
+        ensure!(
+            raw.len() <= crate::wxapkg::MAX_PACKAGE_BYTES,
+            ".wxapkg exceeds size limit"
+        );
         return Ok(raw.to_vec());
     }
+    ensure!(
+        raw.len() <= crate::wxapkg::MAX_PACKAGE_BYTES + V1MMWX_MAGIC.len() + 16,
+        ".wxapkg exceeds size limit"
+    );
     ensure!(
         !raw.starts_with(b"\x28\xB5\x2F\xFD"),
         "Zstd-compressed .wxapkg payload requires uncompressed fallback URL"

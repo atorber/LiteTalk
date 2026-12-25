@@ -512,13 +512,22 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private var remainingUtterances = 0
     @ObservationIgnored private var audioPlayer: AVPlayer?
-    @ObservationIgnored private var playerEndObserver: NSObjectProtocol?
-    @ObservationIgnored private var playerFailObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var playerEndObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var playerFailObserver: NSObjectProtocol?
     @ObservationIgnored private var activeToggleID = UUID()
 
     public override init() {
         super.init()
         synthesizer.delegate = self
+    }
+
+    deinit {
+        if let obs = playerEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = playerFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     public func toggle(webView: WKWebView, fallbackTitle: String) {
@@ -567,9 +576,17 @@ public final class WeChatWebSpeechReader: NSObject, AVSpeechSynthesizerDelegate 
         #endif
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
+        let nc = NotificationCenter.default
+        if let obs = playerEndObserver {
+            nc.removeObserver(obs)
+            playerEndObserver = nil
+        }
+        if let obs = playerFailObserver {
+            nc.removeObserver(obs)
+            playerFailObserver = nil
+        }
         audioPlayer = player
         currentAudioTitle = title
-        let nc = NotificationCenter.default
         playerEndObserver = nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stop()

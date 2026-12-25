@@ -816,6 +816,7 @@ struct PiliAudioPlayerView: View {
     @State private var track: PiliAudioTrack?
     @State private var player: AVPlayer?
     @State private var isPlaying = false
+    @State private var isViewVisible = false
 
     var body: some View {
         VStack(spacing: 20) {
@@ -857,27 +858,41 @@ struct PiliAudioPlayerView: View {
         }
         .navigationTitle("音频 au\(sid)")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            isViewVisible = true
+        }
         .task {
-            if let fetched = try? await PiliPlusAPIClient.shared.fetchAudioTrack(sid: sid) {
-                track = fetched
-                if let url = URL(string: fetched.streamURL) {
-                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Referer": PiliPlusAPIClient.referer]])
-                    let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-                    player = avPlayer
-                    PiliAudioSessionCoordinator.shared.activatePlayback(
-                        title: fetched.title,
-                        artist: fetched.author,
-                        duration: Double(fetched.duration),
-                        currentTime: 0,
-                        rate: 1.0,
-                        player: avPlayer
-                    )
-                    avPlayer.play()
-                    isPlaying = true
-                }
+            isViewVisible = true
+            guard let fetched = try? await PiliPlusAPIClient.shared.fetchAudioTrack(sid: sid),
+                  !Task.isCancelled, isViewVisible else {
+                return
+            }
+            track = fetched
+            if let url = URL(string: fetched.streamURL) {
+                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Referer": PiliPlusAPIClient.referer]])
+                let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                player = avPlayer
+                PiliAudioSessionCoordinator.shared.activatePlayback(
+                    title: fetched.title,
+                    artist: fetched.author,
+                    duration: Double(fetched.duration),
+                    currentTime: 0,
+                    rate: 1.0,
+                    player: avPlayer
+                )
+                avPlayer.play()
+                isPlaying = true
             }
         }
-        .onDisappear { player?.pause() }
+        .onDisappear {
+            isViewVisible = false
+            let active = player
+            active?.pause()
+            active?.replaceCurrentItem(with: nil)
+            player = nil
+            isPlaying = false
+            PiliAudioSessionCoordinator.shared.deactivatePlayback(for: active)
+        }
     }
 }
 
@@ -891,4 +906,10 @@ struct PiliBuiltInWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.stopLoading()
+        uiView.pauseAllMediaPlayback()
+        uiView.loadHTMLString("", baseURL: nil)
+    }
 }

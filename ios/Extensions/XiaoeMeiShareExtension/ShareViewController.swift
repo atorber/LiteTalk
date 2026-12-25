@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -10,9 +11,159 @@ private struct ShareIntakeDraft: Codable {
     var imagePath: String?
 }
 
+private enum ShareImageDownsampler {
+    static let maxExportPixelSize = 2048
+    static let maxPreviewPixelSize = 640
+    static let maxInputBytes = 40 * 1024 * 1024
+
+    static func downsampledJPEGData(
+        from url: URL,
+        maxPixelSize: Int = maxExportPixelSize,
+        quality: CGFloat = 0.82
+    ) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > 0, size <= maxInputBytes,
+              let source = CGImageSourceCreateWithURL(
+                  url as CFURL,
+                  [kCGImageSourceShouldCache: false] as CFDictionary
+              ) else {
+            return nil
+        }
+        return encodeDownsampledJPEG(from: source, maxPixelSize: maxPixelSize, quality: quality)
+    }
+
+    static func downsampledJPEGData(
+        from data: Data,
+        maxPixelSize: Int = maxExportPixelSize,
+        quality: CGFloat = 0.82
+    ) -> Data? {
+        guard !data.isEmpty, data.count <= maxInputBytes,
+              let source = CGImageSourceCreateWithData(
+                  data as CFData,
+                  [kCGImageSourceShouldCache: false] as CFDictionary
+              ) else {
+            return nil
+        }
+        return encodeDownsampledJPEG(from: source, maxPixelSize: maxPixelSize, quality: quality)
+    }
+
+    static let maxInMemoryBitmapPixels: CGFloat = 36_000_000
+
+    static func downsampledJPEGData(
+        from image: UIImage,
+        maxPixelSize: Int = maxExportPixelSize,
+        quality: CGFloat = 0.82
+    ) -> Data? {
+        autoreleasepool {
+            let pixelW = image.size.width * image.scale
+            let pixelH = image.size.height * image.scale
+            let longest = max(pixelW, pixelH)
+            guard longest > 0, pixelW * pixelH <= maxInMemoryBitmapPixels else { return nil }
+            if longest <= CGFloat(maxPixelSize) {
+                return image.jpegData(compressionQuality: quality)
+            }
+            let ratio = CGFloat(maxPixelSize) / longest
+            let targetW = max(1, Int(floor(pixelW * ratio)))
+            let targetH = max(1, Int(floor(pixelH * ratio)))
+            if image.imageOrientation == .up, let cg = image.cgImage {
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+                if let ctx = CGContext(
+                    data: nil,
+                    width: targetW,
+                    height: targetH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                ) {
+                    ctx.interpolationQuality = .medium
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                    if let scaledCG = ctx.makeImage() {
+                        let mutableData = NSMutableData()
+                        if let dest = CGImageDestinationCreateWithData(
+                            mutableData as CFMutableData,
+                            UTType.jpeg.identifier as CFString,
+                            1,
+                            nil
+                        ) {
+                            let props: [CFString: Any] = [
+                                kCGImageDestinationLossyCompressionQuality: max(0.3, min(1.0, quality)),
+                            ]
+                            CGImageDestinationAddImage(dest, scaledCG, props as CFDictionary)
+                            if CGImageDestinationFinalize(dest) {
+                                return mutableData as Data
+                            }
+                        }
+                    }
+                }
+            }
+            let targetSize = CGSize(width: CGFloat(targetW), height: CGFloat(targetH))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+            return rendered.jpegData(compressionQuality: quality)
+        }
+    }
+
+    static func downsampledUIImage(from data: Data, maxPixelSize: Int = maxPreviewPixelSize) -> UIImage? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(
+                  data as CFData,
+                  [kCGImageSourceShouldCache: false] as CFDictionary
+              ),
+              let cgImage = createThumbnail(from: source, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func createThumbnail(from source: CGImageSource, maxPixelSize: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    private static func encodeDownsampledJPEG(
+        from source: CGImageSource,
+        maxPixelSize: Int,
+        quality: CGFloat
+    ) -> Data? {
+        autoreleasepool {
+            guard let cgImage = createThumbnail(from: source, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            let mutableData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                mutableData as CFMutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return nil
+            }
+            let props: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: max(0.3, min(1.0, quality)),
+            ]
+            CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return mutableData as Data
+        }
+    }
+}
+
 private enum ShareExtensionStorage {
     static let appGroupID = "group.dev.agentwechat.xiaomei"
     static let sharePayloadFilename = "pending_share_payload.json"
+    static let shareImagePrefix = "share_image_"
 
     static var sharedContainerURL: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
@@ -25,10 +176,40 @@ private enum ShareExtensionStorage {
         return fallback
     }
 
+    static func cleanupSharedImages(keeping keepPath: String? = nil, maxAge: TimeInterval = 0) {
+        let fm = FileManager.default
+        let dir = sharedContainerURL
+        let keepStandardized = keepPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let now = Date()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(shareImagePrefix), name.hasSuffix(".jpg") else { continue }
+            if let keepStandardized, url.standardizedFileURL.path == keepStandardized {
+                continue
+            }
+            if maxAge > 0,
+               let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(modDate) < maxAge {
+                continue
+            }
+            try? fm.removeItem(at: url)
+        }
+    }
+
     static func persistAndBuildURL(mode: String, title: String, text: String, urlString: String, imageData: Data?) -> URL? {
         var imagePath: String?
         if let imageData, !imageData.isEmpty {
-            let fileURL = sharedContainerURL.appendingPathComponent("share_image_\(Int(Date().timeIntervalSince1970)).jpg")
+            let token = UUID().uuidString.prefix(8)
+            let fileURL = sharedContainerURL.appendingPathComponent(
+                "\(shareImagePrefix)\(Int(Date().timeIntervalSince1970))_\(token).jpg"
+            )
             if (try? imageData.write(to: fileURL, options: .atomic)) != nil {
                 imagePath = fileURL.path
             }
@@ -44,6 +225,8 @@ private enum ShareExtensionStorage {
         if let encoded = try? JSONEncoder().encode(payload) {
             try? encoded.write(to: payloadURL, options: .atomic)
         }
+        // Remove any superseded shared temporary images in the App Group container.
+        cleanupSharedImages(keeping: imagePath, maxAge: 0)
 
         let summary = [title, text, urlString]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -72,6 +255,7 @@ final class ShareViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        ShareExtensionStorage.cleanupSharedImages(maxAge: 3600)
         view.backgroundColor = .systemBackground
         let rootView = ShareComposerRootView(
             loadContent: { [weak self] in
@@ -81,6 +265,7 @@ final class ShareViewController: UIViewController {
                 self?.finishAndOpenHost(mode: mode, title: title, text: text, urlString: urlString, imageData: imageData)
             },
             onCancel: { [weak self] in
+                ShareExtensionStorage.cleanupSharedImages(maxAge: 3600)
                 self?.extensionContext?.cancelRequest(withError: NSError(domain: "XiaoeMeiShareExtension", code: 0))
             }
         )
@@ -126,19 +311,69 @@ final class ShareViewController: UIViewController {
                     }
                 }
                 if imageData == nil, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    if let raw = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
-                        if let img = raw as? UIImage {
-                            imageData = img.jpegData(compressionQuality: 0.85)
-                        } else if let url = raw as? URL, let data = try? Data(contentsOf: url) {
-                            imageData = data
-                        } else if let data = raw as? Data {
-                            imageData = data
-                        }
-                    }
+                    imageData = await Self.extractDownsampledImage(from: provider)
                 }
             }
         }
         return (title, text, urlString, imageData)
+    }
+
+    private nonisolated static func extractDownsampledImage(from provider: NSItemProvider) async -> Data? {
+        final class OnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Data?, Never>?
+            init(_ cont: CheckedContinuation<Data?, Never>) { self.cont = cont }
+            func resume(_ value: Data?) {
+                lock.lock()
+                let pending = cont
+                cont = nil
+                lock.unlock()
+                pending?.resume(returning: value)
+            }
+            deinit { resume(nil) }
+        }
+
+        // Prefer disk-backed file representation first so ImageIO subsamples directly
+        // from disk without decoding a 48MP bitmap into the 120 MB Share Extension limit.
+        let fromFile: Data? = await withCheckedContinuation { cont in
+            let box = OnceBox(cont)
+            _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+                guard let url else {
+                    box.resume(nil)
+                    return
+                }
+                let downsampled = ShareImageDownsampler.downsampledJPEGData(from: url)
+                box.resume(downsampled)
+            }
+        }
+        if let fromFile {
+            return fromFile
+        }
+
+        let fromDataRep: Data? = await withCheckedContinuation { cont in
+            let box = OnceBox(cont)
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                guard let data else {
+                    box.resume(nil)
+                    return
+                }
+                box.resume(ShareImageDownsampler.downsampledJPEGData(from: data))
+            }
+        }
+        if let fromDataRep {
+            return fromDataRep
+        }
+
+        if let raw = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
+            if let url = raw as? URL {
+                return ShareImageDownsampler.downsampledJPEGData(from: url)
+            } else if let data = raw as? Data {
+                return ShareImageDownsampler.downsampledJPEGData(from: data)
+            } else if let img = raw as? UIImage {
+                return ShareImageDownsampler.downsampledJPEGData(from: img)
+            }
+        }
+        return nil
     }
 
     private func finishAndOpenHost(mode: String, title: String, text: String, urlString: String, imageData: Data?) {
@@ -176,6 +411,7 @@ private struct ShareComposerRootView: View {
     @State private var text = ""
     @State private var urlString = ""
     @State private var imageData: Data?
+    @State private var previewImage: UIImage?
     @State private var selectedMode = "friend"
     @State private var loaded = false
 
@@ -189,8 +425,8 @@ private struct ShareComposerRootView: View {
         NavigationStack {
             List {
                 Section("分享内容预览") {
-                    if let imageData, let img = UIImage(data: imageData) {
-                        Image(uiImage: img)
+                    if let previewImage {
+                        Image(uiImage: previewImage)
                             .resizable()
                             .scaledToFit()
                             .frame(maxHeight: 160)
@@ -245,6 +481,9 @@ private struct ShareComposerRootView: View {
                 text = fetched.text
                 urlString = fetched.url
                 imageData = fetched.image
+                if let data = fetched.image {
+                    previewImage = ShareImageDownsampler.downsampledUIImage(from: data)
+                }
                 loaded = true
             }
         }

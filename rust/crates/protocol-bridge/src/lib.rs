@@ -350,6 +350,7 @@ fn project_batch_with_calls(
         contact_removals,
         group_departures,
         moment_read,
+        moment_feed_read,
         read_cutoffs,
         contact_hints,
         sticker_library_changed,
@@ -366,6 +367,7 @@ fn project_batch_with_calls(
         "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
         "groupDepartures":group_departures,"momentNoticesRead": moment_read,
+        "momentFeedRead": moment_feed_read,
         "directoryDigest":directory_digest, "directoryEvents":contact_hints.directory_events,
         "callEvents":call_events, "migrationEvents":migration_events,
         "ownProfileUpdates":own_profile_updates,
@@ -420,6 +422,7 @@ type ProjectedCommands = (
     Vec<Value>,
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
+    Option<u32>,
     Option<u32>,
     std::collections::BTreeMap<String, u32>,
     contact_changes::Hints,
@@ -487,6 +490,7 @@ pub(crate) fn project_commands(
     let mut contact_removals = std::collections::BTreeSet::new();
     let mut group_departures = std::collections::BTreeSet::new();
     let mut moment_read: Option<u32> = None;
+    let mut moment_feed_read: Option<u32> = None;
     let mut read_controls = Vec::new();
     let mut read_cutoffs = std::collections::BTreeMap::<String, u32>::new();
     let mut contact_hints = contact_changes::Hints::default();
@@ -616,6 +620,14 @@ pub(crate) fn project_commands(
                     (Some(0), _) | (_, None) => 0,
                     (prior, Some(up_to)) => prior.unwrap_or_default().max(up_to),
                 });
+                continue;
+            }
+            if let Some(read) =
+                wechat_protocol::read_control::parse_remote_moment_feed_read(&msg, account)
+            {
+                read_controls.push(json!({"receipt":read_sync::receipt(&command.payload),
+                    "op":9,"time":read.up_to}));
+                moment_feed_read = Some(moment_feed_read.unwrap_or_default().max(read.up_to));
                 continue;
             }
             if let Some(ev) =
@@ -1046,6 +1058,7 @@ pub(crate) fn project_commands(
         contact_removals,
         group_departures,
         moment_read,
+        moment_feed_read,
         read_cutoffs,
         contact_hints,
         sticker_library_changed,
@@ -1451,6 +1464,63 @@ mod tests {
         assert_eq!(rows[2]["groupSenderID"], "alice");
         assert!(rows[3]["callHistory"]["detail"].is_null());
         assert_eq!(page["deferred"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn call_history_parses_wording_type_duration_and_legacy_multi_root() {
+        let items = [
+            fixture_message_kind(
+                "peer",
+                DEMO_ACCOUNT,
+                "<voipmsg type='VoIPBubbleMsg'><VoIPBubbleMsg><roomid>101</roomid><room_type>1</room_type><wording_type>0x10000</wording_type><duration>134</duration><msg>Duration 02:14</msg></VoIPBubbleMsg></voipmsg>",
+                901,
+                200,
+                50,
+            ),
+            fixture_message_kind(
+                "peer",
+                DEMO_ACCOUNT,
+                "<voipmsg type='VoIPBubbleMsg'><VoIPBubbleMsg><roomid>102</roomid><room_type>0</room_type><wording_type>4609</wording_type><msg>对方已取消</msg></VoIPBubbleMsg></voipmsg>",
+                902,
+                201,
+                50,
+            ),
+            fixture_message_kind(
+                DEMO_ACCOUNT,
+                "peer",
+                "<voipmsg type='VoIPBubbleMsg'><VoIPBubbleMsg><roomid>103</roomid><room_type>1</room_type><duration>45</duration><msg>通话中断</msg></VoIPBubbleMsg></voipmsg>",
+                903,
+                202,
+                50,
+            ),
+            fixture_message_kind(
+                "peer",
+                DEMO_ACCOUNT,
+                "<voipinvitemsg><roomid>104</roomid><invite_type>1</invite_type></voipinvitemsg><voipextinfo><recvtime>1700000000</recvtime></voipextinfo><voiplocalinfo><wording_type>0x1201</wording_type><duration>0</duration><diaplay_content>Call canceled by other user</diaplay_content></voiplocalinfo>",
+                904,
+                203,
+                50,
+            ),
+        ]
+        .into_iter()
+        .map(|payload| (5, payload))
+        .collect::<Vec<_>>();
+        let page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&items, 4, 0).unwrap(), &[], DEMO_ACCOUNT).unwrap(),
+        )
+        .unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["callHistory"]["outcome"], "connected");
+        assert_eq!(rows[0]["callHistory"]["durationSeconds"], 134);
+        assert_eq!(rows[0]["callHistory"]["video"], false);
+        assert_eq!(rows[1]["callHistory"]["outcome"], "canceled_by_peer");
+        assert_eq!(rows[1]["callHistory"]["video"], true);
+        assert_eq!(rows[2]["callHistory"]["outcome"], "connected");
+        assert_eq!(rows[2]["callHistory"]["durationSeconds"], 45);
+        assert_eq!(rows[3]["callHistory"]["outcome"], "canceled_by_peer");
+        assert_eq!(rows[3]["callHistory"]["detail"], "Call canceled by other user");
+        assert_eq!(rows[3]["callHistory"]["video"], false);
     }
 
     #[test]

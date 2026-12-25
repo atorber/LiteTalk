@@ -2,10 +2,20 @@
 
 [English](README.md) | 简体中文
 
+> [!WARNING]
+> **风险提示与免责声明**
+>
+> - **非官方声明：** LiteTalk（小而美）为独立开源项目，与腾讯或微信无任何隶属、合作、授权或背书关系。
+> - **账号与风控风险：** 通过非官方协议客户端接入微信可能违反微信相关服务协议，存在触发安全风控、功能受限乃至账号永久封禁的风险。请充分了解相关风险后再行使用，切勿在无法承受风险的情况下用于主力或重要账号。
+> - **适用范围与严禁滥用：** 本项目仅用于个人合理使用、互操作性探索及技术学习研究。**严禁**将本项目或其底层协议库用于批量群发/垃圾信息、诈骗、冒充他人、违规抓取数据、自动化养号、非法商业化云控/外挂或其他任何黑灰产及违法违规活动。
+> - **责任自负：** 作者及贡献者不对因使用、修改或滥用本软件导致的任何账号损失、数据损失或法律责任承担任何担保或赔偿义务；使用者及下游集成方须自行遵守所在司法辖区的法律法规与相关平台规则。
+
 ## 最近更新与影响
 
 | iOS 构建号 | 更新内容 | 对使用的影响 |
 | --- | --- | --- |
+| **145（2026-12-24）** | **同步上游 `agent-wechat` v4.14.0**（1v1 高清 24fps 视频通话上行、旧版 type-50 VoIP 语音来电支持、朋友圈新动态提示与已读同步、文本与媒体消息部分引用回复）、**微信指数（`wxindex`）搜索路由与 JSON 解析修复**、**小程序 WeUI 扩展库（`wxfa43a4a7041a84de`）识别/缓存刷新/双档下载与分包脚本合成修复**，以及**中英文风险提示与免责声明**。 | 1v1 视频通话画质更清晰（24fps），旧版语音来电可正常接听；聊天支持选取部分文字进行引用回复；微信指数趋势卡片解析更准确；依赖 `weui-miniprogram` 的小程序组件与样式恢复正常渲染。 |
+| **144（2026-12-21）** | **全仓内存泄露、Jetsam OOM 与句柄生命周期深度治理**（远程图片流式限长与 `ImageIO` 缩略图下采样、音乐封面 32 MiB 像素上限、分享扩展磁盘流式子采样防 120 MB Jetsam 强杀、Rust 响应体/迁移语音/`.wxapkg` 限长读取与 WebP `image::Limits`、PiliPlus 后台下载 `expirationHandler` 到期自动暂停、小程序 HTTP/WebSocket 会话销毁、通话/语音/助听音频管线 `deinit` 回收及续体/睡眠定时器竞态修复）、**多语种本地化词条更新**，以及 **GitHub Actions 无签名 IPA 自动构建发布流水线**。 | 长时间挂机、密集浏览大图、系统分享大图及后台缓存视频时不再触发内存暴涨或后台断言超时强杀；音视频、网络会话与文件句柄退出即释放。 |
 | **143（2026-12-18）** | **通话语音与 CallKit 修复**（接通后默认开麦、修复 CallKit 音频与来电接听生命周期并改为默认关闭、`AVAudioEngine` 配置变更自动恢复、修复异常通话提示每次启动重复弹出）、**视频号与看一看边下边播**（头部实时流解密与缓存清理）、**微信状态发布器/历史与个人资料同步**、**服务通知/发票解析优化**，以及**小程序缺失路由兜底回退**。 | 通话接通后立即正常传声，不再被 CallKit 冲突阻断；“本机通话结果未确认”提示不再每次重启重复弹出；视频号与看一看视频支持流式即点即播。 |
 | **142（2026-12-18）** | 同步上游 4.10.1；新增**图片自动下载高清原图与后台恢复**、**标为未读**、**新的朋友全流程 + 企业微信（OpenIM）**、**红包/转账/群收款（AA）协议与状态**、**局域网从手机导入聊天记录（macOS 接收端协议）**、**朋友圈/听一听/看一看/卡片 IPA 对齐**、**小程序/小游戏兼容与内置小程序**、**完整 PiliPlus iOS 移植（含一键分享）**，以及**系统分享扩展与桌面小组件**和闪退修复。 | 聊天图片自动下载清晰原图、后台返回不再退回待加载；进入会话直达最新消息；支持局域网导入手机聊天记录；底部新增 PiliPlus 标签页并可一键分享视频卡片到联系人/群聊。 |
 | **141（2026-12-14）** | 同步上游 4.7.2，完善消息归档与已读同步、登录恢复、通话音频和小程序渲染。 | 发送消息后，其他可见的图片和表情不再重新加载；后台语音默认关闭。 |
@@ -14,6 +24,32 @@
 | **111** | 更换图标，支持简体中文和英文，消息提示音与来电铃声由系统声音策略控制。 | 在「设置 → 语言」切换应用内语言；主屏幕名称由 iOS 的应用语言决定。静音影响声音，不影响横幅和角标。 |
 | **110** | 当 iOS 仍允许后台运行时，原长连接恢复按服务端间隔发送业务心跳。 | 有新消息提示再拉取，不增加短链轮询，后台掉线也不重连。iOS 挂起应用后不保证继续收信。 |
 | **109** | 聊天设置可切换普通／私密模式，支持通过 Face ID 销毁本机私密会话。 | 销毁会清除这台 iPhone 上该会话的私密数据与配对凭据，并切回普通模式；不会删除对方的副本。 |
+
+### Build 145（2026-12-24）详细变更
+
+- **上游同步（`agent-wechat` v4.14.0）与通话/VoIP：**
+  - 同步 `rust/Cargo.lock`、`rust/Cargo.toml` 及底层协议 crate 至上游 `agent-wechat` v4.14.0。
+  - 新增 1v1 高清 24fps 视频通话上行（`CallVideoSender.swift`、`call_video.rs`）、旧版 type-50 VoIP 语音来电适配（`call_voice/legacy.rs`、`call_notifications.rs`、`call_signaling.rs`、`WorkspaceCalls.swift`、`CallFeatureUI.swift`），并完善通话结果解析及好友专属/自定义铃声播放。
+- **聊天部分引用回复与朋友圈新动态同步：**
+  - 支持对文本与媒体消息进行部分文字引用回复（`ChatConversationUI.swift`、`message_projection.rs`、`text_send.rs`、`PictureModel.swift`、`StickerModel.swift`、`VideoModel.swift`、`VoiceModel.swift`）。
+  - 接入朋友圈新动态提示与已读状态同步（`MomentsPanel.swift`、`DiscoverAndMeTabs.swift`、`WorkspaceNotifications.swift`）。
+- **微信指数（`wxindex`）搜索与趋势 UI 修复：**
+  - 修复微信指数搜索路由（`S1S_VERTICAL/22`、`VERTICAL/14`、`H5ExtTransfer` `mmpcwebsearch`）与 JSON 解析逻辑（忽略搜索 section 计数，支持 `subItems[0]` type `1058`、JSON 字符串数组与 `group_wxindex`），涉及 `ecosystem_ext.rs` 与 `OfficialAccountsAndSearchPanels.swift`。
+- **小程序 WeUI 扩展库（`wxfa43a4a7041a84de`）修复：**
+  - 修复扩展库识别、缓存属性刷新、双 profile 下载、`client_js_ext_info` 解析及分包脚本合成（`wechat-ext-miniprogram`、`MiniProgramJSAPIRouter.swift`），解决 `weui-miniprogram` 组件缺失与样式异常问题。
+- **文档与风险提示：**
+  - 在 `README.md` 与 `README.zh-CN.md` 顶部补充醒目的中英文风险提示与免责声明（非官方声明、账号风控风险、严禁滥用边界与责任自负）。
+
+### Build 144（2026-12-21）详细变更
+
+- **全仓内存泄露与 Jetsam OOM 深度治理：**
+  - 新增 `BoundedRemoteImageFetcher`（流式字节上限 + `ImageIO` 缩略图下采样）、`MusicArtworkCache` 32 MiB 像素成本上限，以及 `XiaoeMeiShareExtension` 磁盘流式子采样与 36 MP 像素上限保护，避免大图触发扩展进程 120 MB Jetsam 强杀。
+  - 在 Rust `protocol-bridge` 与 `wechat-ext-miniprogram` 将无界响应体读取统一改为分块限长读取，对 WebP 转码强制施加 `image::Limits`（`4096 × 4096` / `64 MiB`），并对局域网迁移语音及 `.wxapkg` 缓存读取施加字节上限与原子写失败临时文件清理。
+- **后台任务断言、网络会话与音视频/文件句柄回收：**
+  - 为 PiliPlus 后台视频下载补全单次幂等 `expirationHandler` 与任务世代令牌，后台配额到期时自动取消并保存为可 `Range` 续传的 `.paused` 状态，消除超时被 iOS `RunningBoard` 强杀进程的风险；修复 `FileHandle` 与旧 `URLSession` 泄露，收敛 DLNA 探测至私有局域网主机。
+  - 为小程序 HTTP 与 WebSocket 会话补全弱委托代理与 `invalidateAndCancel()` 析构销毁；配对本地视频安全作用域访问；为 `CallDeviceAudio`、`VoiceCapture`、`HearingAidController` 补全 `deinit` 音频/识别管线回收，消除 `CallCaptureConverter` 早退抛错裸指针泄露。
+- **异步取消竞态、多语种词条与 CI 自动发版：**
+  - 修复睡眠定时器世代隔离与 `Task.sleep` 取消误触发问题；为扫码、视频抽帧与微信运动 `HKStatisticsQuery` 补全单次幂等续体守卫；更新本地化词条目录，并新增 `.github/workflows/release-ipa.yml` 自动构建未签名 IPA 发布至 GitHub Releases。
 
 ### Build 143（2026-12-18）详细变更
 

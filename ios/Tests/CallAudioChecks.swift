@@ -4,9 +4,12 @@ import Foundation
 @main
 private enum CallAudioChecks {
     static func main() throws {
-        try checkOfflineGraph()
+        if !CommandLine.arguments.contains("--capture-only") {
+            try checkOfflineGraph()
+        }
         if !CommandLine.arguments.contains("--playback-only") {
             try checkPacketization()
+            try checkInvalidFormatRejection()
         }
         print("Call audio checks passed (including isolated playback mute).")
     }
@@ -79,5 +82,27 @@ private enum CallAudioChecks {
         precondition((3...4).contains(frames.count), "480 input frames at 48kHz should yield about 160 output samples each")
         precondition(frames == cleanFrames, "retired PCM joined a new frame")
         precondition(frames.allSatisfy { $0.contains { $0 < -1024 } }, "resampler produced no signal")
+    }
+
+    private static func checkInvalidFormatRejection() throws {
+        let quadLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic)!
+        let invalidFormats: [AVAudioFormat] = [
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: false),
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true),
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false, channelLayout: quadLayout),
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 4_000, channels: 1, interleaved: false),
+        ].compactMap { $0 }
+        precondition(invalidFormats.count == 4, "failed to construct invalid test formats")
+
+        for _ in 0..<256 {
+            for badFormat in invalidFormats {
+                do {
+                    _ = try CallCaptureConverter(input: badFormat)
+                    preconditionFailure("expected CallAudioIssue.invalidRoute for \(badFormat)")
+                } catch CallAudioIssue.invalidRoute {
+                    // Expected early-throw without leaking raw PCM frame buffer.
+                }
+            }
+        }
     }
 }

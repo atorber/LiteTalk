@@ -1402,7 +1402,7 @@ async fn submit_sticker(
                 .send_sticker_chunk_with_quote_raw_guarded(
                     &chunk,
                     StickerChunkSize::LongLink,
-                    quote,
+                    quote.clone(),
                     || {
                         anyhow::ensure!(current(), "Foreground sticker scope ended");
                         handed_off = true;

@@ -1195,6 +1195,7 @@ struct GlobalWebSearchPanel: View {
     let workspace: NativeWorkspace?
     var store: DemoStore? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var selectedVertical: WeChatSearchVertical = .all
     @State private var scopedVertical: WeChatSearchVertical? = nil
@@ -1243,7 +1244,14 @@ struct GlobalWebSearchPanel: View {
             }
         }
         .onDisappear {
+            suggestTask?.cancel()
             speechNarrator.stop()
+            dictation.stopDictation()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                dictation.stopDictation()
+            }
         }
         .background(Color(.systemGroupedBackground))
         .onChange(of: query) { _, newVal in
@@ -1810,17 +1818,17 @@ struct GlobalWebSearchPanel: View {
         .listStyle(.insetGrouped)
     }
 
+    @ViewBuilder
     private var resultsListView: some View {
-        List {
-            if selectedVertical == .moments {
-                Section {
-                    momentsFilterBar
+        if selectedVertical == .wxIndex {
+            wxIndexResultsView
+        } else {
+            List {
+                if selectedVertical == .moments {
+                    Section {
+                        momentsFilterBar
+                    }
                 }
-            } else if selectedVertical == .wxIndex {
-                Section {
-                    wxIndexQuickCard
-                }
-            }
 
             if searching {
                 HStack(spacing: 10) {
@@ -1930,6 +1938,99 @@ struct GlobalWebSearchPanel: View {
             }
         }
         .listStyle(.insetGrouped)
+        }
+    }
+
+    private var wxIndexResultsView: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                if searching {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(AppLanguage.text("正在搜索…"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                } else if !results.isEmpty {
+                    ForEach(results) { item in
+                        Button {
+                            handleTap(item)
+                        } label: {
+                            WxIndexResultCardView(item: item, highlightQuery: query)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 8) {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.25))
+                            .frame(width: 24, height: 0.5)
+                        Circle()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 3, height: 3)
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.25))
+                            .frame(width: 24, height: 0.5)
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 24)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 32))
+                            .foregroundStyle(wechatGreen)
+                        Text(
+                            errorMessage ?? String(
+                                format: AppLanguage.text("暂未查询到「%@」的微信指数数据"),
+                                query.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                        HStack(spacing: 10) {
+                            if errorMessage != nil {
+                                Button(AppLanguage.text("重试")) {
+                                    Task { await search(offset: 0) }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(wechatGreen)
+                            }
+                            Button {
+                                openOfficialWxIndexMiniProgram(keyword: query)
+                            } label: {
+                                Text(AppLanguage.text("在微信指数小程序中查看"))
+                                    .font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(wechatGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+        }
+        .background(Color(.systemGroupedBackground))
     }
 
     @ViewBuilder
@@ -2105,8 +2206,8 @@ struct GlobalWebSearchPanel: View {
             activeSheet = .momentDetail(postId: fid)
             return
         }
-        if kind == "wxindex" {
-            openOfficialWxIndexMiniProgram()
+        if kind == "wxindex" || item.indexValue != nil || !(item.indexSeries ?? []).isEmpty {
+            openOfficialWxIndexMiniProgram(keyword: sanitizedSearchText(item.title), pagePath: item.weappPath)
             return
         }
         if (item.weappAppId?.isEmpty == false || item.weappUsername?.isEmpty == false)
@@ -2207,7 +2308,14 @@ struct GlobalWebSearchPanel: View {
             if case .success(let reply) = res {
                 suggestions = reply.webSearch?.suggestions ?? []
                 if results.isEmpty, let instant = reply.webSearch?.items, !instant.isEmpty {
-                    results = instant
+                    if scope == "wxindex" {
+                        results = instant.filter {
+                            ($0.itemType == "wxindex" || $0.indexValue != nil || !($0.indexSeries ?? []).isEmpty)
+                                && ($0.indexValue != nil || !($0.indexSeries ?? []).isEmpty)
+                        }
+                    } else {
+                        results = instant
+                    }
                 }
             }
         }
@@ -2275,9 +2383,17 @@ struct GlobalWebSearchPanel: View {
                     combined.append(item)
                 }
             }
-            var filteredCombined = selectedVertical == .moments ? filterMomentResults(combined) : combined
+            var filteredCombined: [GlobalSearchResultPayload]
             if selectedVertical == .moments {
+                filteredCombined = filterMomentResults(combined)
                 filteredCombined.sort { ($0.snsCreateTime ?? 0) > ($1.snsCreateTime ?? 0) }
+            } else if selectedVertical == .wxIndex {
+                filteredCombined = combined.filter {
+                    ($0.itemType == "wxindex" || $0.indexValue != nil || !($0.indexSeries ?? []).isEmpty)
+                        && ($0.indexValue != nil || !($0.indexSeries ?? []).isEmpty)
+                }
+            } else {
+                filteredCombined = combined
             }
             if offset == 0 {
                 results = filteredCombined
@@ -2287,9 +2403,9 @@ struct GlobalWebSearchPanel: View {
                 }
             }
             suggestions = reply.webSearch?.suggestions ?? []
-            relatedQueries = reply.webSearch?.relatedQueries ?? []
-            nextOffset = reply.webSearch?.nextOffset ?? (offset + 10)
-            hasMore = reply.webSearch?.hasMore ?? false
+            relatedQueries = selectedVertical == .wxIndex ? [] : (reply.webSearch?.relatedQueries ?? [])
+            nextOffset = selectedVertical == .wxIndex ? 0 : (reply.webSearch?.nextOffset ?? (offset + 10))
+            hasMore = selectedVertical == .wxIndex ? false : (reply.webSearch?.hasMore ?? false)
             if selectedVertical == .moments {
                 momentsCursor = reply.webSearch?.sessionBufferBase64
             }
@@ -2472,51 +2588,53 @@ struct GlobalWebSearchPanel: View {
                     }
                 }
             }
-            HStack(spacing: 10) {
-                Button {
-                    openOfficialWxIndexMiniProgram()
-                } label: {
-                    Label(AppLanguage.text("微信指数小程序"), systemImage: "app.dashed")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(wechatGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        submitQuery("微信指数")
-                    } else {
-                        let q = "\(trimmed) 微信指数"
-                        let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-                        if let url = URL(string: "https://weixin.sogou.com/weixin?type=2&query=\(encoded)") {
-                            activeSheet = .web(url)
-                        }
-                    }
-                } label: {
-                    Label(AppLanguage.text("搜指数解读"), systemImage: "safari")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .foregroundStyle(.primary)
-                }
-                .buttonStyle(.plain)
+            Button {
+                openOfficialWxIndexMiniProgram()
+            } label: {
+                Label(AppLanguage.text("进入微信指数小程序"), systemImage: "app.dashed")
+                    .font(.caption.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(wechatGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .foregroundStyle(.white)
             }
+            .buttonStyle(.plain)
         }
         .padding(.vertical, 4)
     }
 
-    private func openOfficialWxIndexMiniProgram() {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func openOfficialWxIndexMiniProgram(keyword: String? = nil, pagePath: String? = nil) {
+        var cleanKeyword = (keyword ?? query).trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" - 微信指数", "-微信指数", " 微信指数"] {
+            if cleanKeyword.hasSuffix(suffix) {
+                cleanKeyword = String(cleanKeyword.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        var resolvedPath = pagePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        while resolvedPath.hasPrefix("/") {
+            resolvedPath.removeFirst()
+        }
+        var queryParams: [String: String] = [:]
+        if resolvedPath.isEmpty {
+            if !cleanKeyword.isEmpty {
+                var allowed = CharacterSet.urlQueryAllowed
+                allowed.remove(charactersIn: "&=+#")
+                let encoded = cleanKeyword.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanKeyword
+                resolvedPath = "page/detail/detail?q=\(encoded)"
+                queryParams["q"] = cleanKeyword
+            } else {
+                resolvedPath = "page/index/index"
+            }
+        } else if !cleanKeyword.isEmpty && !resolvedPath.contains("q=") {
+            queryParams["q"] = cleanKeyword
+        }
+
         let launch = MiniProgramLaunchInfo(
             appId: "wxc026e7662ec26a3a",
-            username: nil,
-            pagePath: nil,
-            query: trimmed.isEmpty ? [:] : ["word": trimmed],
+            username: "gh_935b85261f35@app",
+            pagePath: resolvedPath,
+            query: queryParams,
             scene: 1005,
             title: AppLanguage.text("微信指数"),
             sourceDisplayName: AppLanguage.text("微信指数"),
@@ -2778,8 +2896,8 @@ private struct SearchStickerPreviewSheet: View {
     private func copyOrSaveSticker(saveToAlbum: Bool) async {
         let urlStr = item.url.isEmpty ? (item.iconUrl ?? "") : item.url
         guard let url = URL(string: urlStr),
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let image = UIImage(data: data) else {
+              let data = await BoundedRemoteImageFetcher.fetchData(from: url, maxBytes: 10 * 1024 * 1024),
+              let image = BoundedRemoteImageFetcher.decodeDownsampledImage(from: data, maxPixelSize: 1024) else {
             statusText = AppLanguage.text("加载表情图片失败")
             return
         }
@@ -4173,159 +4291,333 @@ private struct WxIndexResultCardView: View {
     let item: GlobalSearchResultPayload
     let highlightQuery: String
 
-    private var cleanTitle: String {
-        let t = sanitizedSearchText(item.title)
-        return t.isEmpty ? sanitizedSearchText(highlightQuery) : t
+    private let wechatGreen = Color(red: 0.03, green: 0.76, blue: 0.38)
+    private let wechatRed = Color(red: 0.98, green: 0.32, blue: 0.32)
+
+    private var displayTitle: String {
+        let raw = sanitizedSearchText(item.title)
+        let base = raw.isEmpty ? sanitizedSearchText(highlightQuery) : raw
+        if base.isEmpty { return AppLanguage.text("微信指数") }
+        if base.contains("微信指数") { return base }
+        return "\(base) - \(AppLanguage.text("微信指数"))"
     }
 
     private var formattedIndexValue: String {
-        guard let val = item.indexValue else { return "--" }
+        guard let val = item.indexValue ?? item.indexSeries?.last else { return "--" }
         let nf = NumberFormatter()
         nf.numberStyle = .decimal
         return nf.string(from: NSNumber(value: val)) ?? "\(val)"
     }
 
-    private var isPositiveRate: Bool {
-        guard let rate = item.indexDayRate?.trimmingCharacters(in: .whitespacesAndNewlines), !rate.isEmpty else {
-            return true
+    private var dateLabel: String {
+        if let label = item.indexDateLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
         }
-        return !rate.hasPrefix("-")
+        if let lastTs = item.indexTimestamps?.last, lastTs > 0 {
+            let dt = Date(timeIntervalSince1970: TimeInterval(lastTs))
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
+            let m = cal.component(.month, from: dt)
+            let d = cal.component(.day, from: dt)
+            return "\(m)月\(d)日指数"
+        }
+        if let time = item.publishTime?.trimmingCharacters(in: .whitespacesAndNewlines), !time.isEmpty {
+            return sanitizedSearchText(time)
+        }
+        return AppLanguage.text("最新指数")
+    }
+
+    private var rateInfo: (text: String, isPositive: Bool)? {
+        if let rate = item.indexDayRate?.trimmingCharacters(in: .whitespacesAndNewlines), !rate.isEmpty {
+            let clean = sanitizedSearchText(rate)
+                .replacingOccurrences(of: "▲", with: "")
+                .replacingOccurrences(of: "▼", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isNeg = (item.indexRateSign ?? 0) < 0 || clean.hasPrefix("-")
+            let display = clean.hasPrefix("+") || clean.hasPrefix("-") ? String(clean.dropFirst()) : clean
+            return (display, !isNeg)
+        }
+        if let series = item.indexSeries, series.count >= 2 {
+            let last = series[series.count - 1]
+            let prev = series[series.count - 2]
+            if last > 0 && prev > 0 {
+                let diff = last >= prev ? (last - prev) : (prev - last)
+                let pct = (Double(diff) / Double(prev)) * 100.0
+                return (String(format: "%.2f%%", pct), last >= prev)
+            } else if prev == 0 && last > 0 {
+                return ("100.00%", true)
+            } else if prev == 0 && last == 0 {
+                return ("0.00%", true)
+            } else {
+                return ("100.00%", false)
+            }
+        }
+        return nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                Label {
-                    Text(AppLanguage.text("微信指数"))
-                        .font(.caption.weight(.semibold))
-                } icon: {
-                    Image(systemName: "chart.xyaxis.line")
-                        .font(.caption)
-                }
-                .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color(red: 0.03, green: 0.76, blue: 0.38).opacity(0.12), in: Capsule())
-
-                Text(highlightedKeyword(
-                    cleanTitle,
-                    keyword: highlightQuery,
-                    color: Color(red: 0.03, green: 0.76, blue: 0.38)
-                ))
-                .font(.headline)
+        VStack(alignment: .leading, spacing: 0) {
+            Text(displayTitle)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
+                .padding(.bottom, 12)
 
-                Spacer()
-
-                if let time = item.publishTime, !time.isEmpty {
-                    Text(sanitizedSearchText(time))
-                        .font(.caption2)
+            HStack(spacing: 0) {
+                VStack(spacing: 6) {
+                    Text(dateLabel)
+                        .font(.system(size: 14))
                         .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
                     Text(formattedIndexValue)
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .font(.system(size: 22, weight: .semibold))
+                        .monospacedDigit()
                         .foregroundStyle(.primary)
-                    Text(AppLanguage.text("热度指数"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
+                .frame(maxWidth: .infinity)
 
-                if let rate = item.indexDayRate, !rate.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 3) {
-                            Image(systemName: isPositiveRate ? "arrow.up.right" : "arrow.down.right")
-                                .font(.caption.weight(.semibold))
-                            Text(sanitizedSearchText(rate))
-                                .font(.subheadline.weight(.semibold))
+                VStack(spacing: 6) {
+                    Text(AppLanguage.text("日环比"))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                    if let rate = rateInfo {
+                        HStack(spacing: 4) {
+                            Text(rate.text)
+                                .font(.system(size: 22, weight: .semibold))
+                                .monospacedDigit()
+                            Text(rate.isPositive ? "▲" : "▼")
+                                .font(.system(size: 11, weight: .bold))
                         }
-                        .foregroundStyle(isPositiveRate ? .red : Color(red: 0.03, green: 0.76, blue: 0.38))
-                        Text(AppLanguage.text("日环比"))
-                            .font(.caption2)
+                        .foregroundStyle(rate.isPositive ? wechatRed : wechatGreen)
+                    } else {
+                        Text("--")
+                            .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(.secondary)
                     }
                 }
+                .frame(maxWidth: .infinity)
+            }
+            .padding(.vertical, 10)
 
-                Spacer()
+            Divider()
+                .padding(.top, 4)
 
-                if let series = item.indexSeries, series.count >= 2 {
-                    WxIndexSparklineView(values: series)
-                        .frame(width: 110, height: 38)
-                }
+            if let series = item.indexSeries, series.count >= 2 {
+                Text("\(series.count)\(AppLanguage.text("天指数趋势"))")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .padding(.top, 16)
+                    .padding(.bottom, 10)
+
+                WxIndexTrendChartView(values: series, timestamps: item.indexTimestamps ?? [])
+                    .frame(height: 205)
+                    .padding(.bottom, 12)
             }
 
-            if !item.summary.isEmpty {
-                Text(sanitizedSearchText(item.summary))
-                    .font(.caption)
+            Divider()
+
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 20, height: 20)
+                        .shadow(color: Color.black.opacity(0.08), radius: 1, y: 0.5)
+                    HStack(spacing: 1.8) {
+                        Capsule().fill(wechatGreen).frame(width: 2, height: 6)
+                        Capsule().fill(wechatGreen).frame(width: 2, height: 11)
+                        Capsule().fill(wechatGreen).frame(width: 2, height: 8)
+                        Capsule().fill(wechatGreen).frame(width: 2, height: 5)
+                    }
+                }
+                Text(AppLanguage.text("微信指数"))
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            HStack {
-                Text(sanitizedSearchText(item.source.isEmpty ? "微信指数官方统计" : item.source))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
                 Spacer()
-                if !item.url.isEmpty {
-                    Text(AppLanguage.text("查看趋势详情 ›"))
-                        .font(.caption2)
-                        .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
-                }
             }
+            .padding(.top, 12)
         }
-        .padding(.vertical, 6)
     }
 }
 
-private struct WxIndexSparklineView: View {
+private struct WxIndexTrendChartView: View {
     let values: [UInt64]
+    let timestamps: [UInt64]
+
+    private let wechatGreen = Color(red: 0.03, green: 0.76, blue: 0.38)
+
+    private var yAxisMax: Double {
+        let maxVal = values.max() ?? 0
+        if maxVal == 0 { return 5 }
+        let digits = String(maxVal).count
+        if digits > 1 {
+            let str = String(maxVal)
+            let firstTwo = Int(str.prefix(2)) ?? 10
+            let firstOne = Int(str.prefix(1)) ?? 1
+            let rounded = (firstTwo % 10 >= 5) ? (firstOne + 1) * 10 : (firstOne * 10 + 5)
+            return Double(rounded) * pow(10.0, Double(digits - 2))
+        }
+        return maxVal > 5 ? 10 : 5
+    }
+
+    private func formatYAxis(_ val: Double) -> String {
+        if val <= 0 { return "0" }
+        if val >= 1_000_000_000 { return "\(Int(val / 1_000_000_000))B" }
+        if val >= 1_000_000 { return "\(Int(val / 1_000_000))M" }
+        if val >= 1_000 { return "\(Int(val / 1_000))K" }
+        return "\(Int(val))"
+    }
+
+    private var dateLabels: [String] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
+        let fmt: (Date) -> String = { d in
+            "\(cal.component(.month, from: d))/\(cal.component(.day, from: d))"
+        }
+        if timestamps.count == values.count {
+            return timestamps.map { fmt(Date(timeIntervalSince1970: TimeInterval($0))) }
+        }
+        let end = cal.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        return (0..<values.count).map { idx in
+            let offset = idx - (values.count - 1)
+            let d = cal.date(byAdding: .day, value: offset, to: end) ?? end
+            return fmt(d)
+        }
+    }
+
+    private var xTickIndices: [Int] {
+        let n = values.count
+        guard n >= 2 else { return Array(0..<n) }
+        if n <= 8 { return Array(0..<n) }
+        let targetTicks = 7
+        var indices: [Int] = []
+        let step = Double(n - 1) / Double(targetTicks)
+        for i in 0...targetTicks {
+            let idx = Int((Double(i) * step).rounded())
+            if indices.last != idx {
+                indices.append(idx)
+            }
+        }
+        if indices.last != n - 1 {
+            indices[indices.count - 1] = n - 1
+        }
+        return indices
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            let maxVal = values.max() ?? 1
-            let minVal = values.min() ?? 0
-            let span = max(Double(maxVal &- minVal), 1.0)
-            let count = max(values.count - 1, 1)
-            let accent = Color(red: 0.03, green: 0.76, blue: 0.38)
+        let yMax = max(yAxisMax, 1)
+        let ticks = (0...5).map { Double($0) * (yMax / 5.0) }.reversed()
+        let labels = dateLabels
+        let tickIdxs = xTickIndices
 
-            ZStack {
-                Path { path in
-                    for (idx, v) in values.enumerated() {
-                        let x = geo.size.width * CGFloat(idx) / CGFloat(count)
-                        let y = geo.size.height * (1.0 - CGFloat(Double(v &- minVal) / span))
-                        if idx == 0 {
-                            path.move(to: CGPoint(x: x, y: geo.size.height))
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        }
-                    }
-                    path.addLine(to: CGPoint(x: geo.size.width, y: geo.size.height))
-                    path.closeSubpath()
-                }
-                .fill(
-                    LinearGradient(
-                        colors: [accent.opacity(0.24), accent.opacity(0.02)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-                Path { path in
-                    for (idx, v) in values.enumerated() {
-                        let x = geo.size.width * CGFloat(idx) / CGFloat(count)
-                        let y = geo.size.height * (1.0 - CGFloat(Double(v &- minVal) / span))
-                        if idx == 0 {
-                            path.move(to: CGPoint(x: x, y: y))
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
+        VStack(spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .trailing) {
+                    ForEach(Array(ticks.enumerated()), id: \.offset) { idx, val in
+                        Text(formatYAxis(val))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        if idx < 5 {
+                            Spacer(minLength: 0)
                         }
                     }
                 }
-                .stroke(accent, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                .frame(width: 34)
+
+                GeometryReader { _ in
+                    Canvas { context, size in
+                        let w = size.width
+                        let h = size.height
+                        let padTop: CGFloat = 6
+                        let padBot: CGFloat = 6
+                        let plotH = max(h - padTop - padBot, 1)
+
+                        for i in 0...5 {
+                            let y = padTop + plotH * CGFloat(i) / 5.0
+                            var grid = Path()
+                            grid.move(to: CGPoint(x: 0, y: y))
+                            grid.addLine(to: CGPoint(x: w, y: y))
+                            if i == 5 {
+                                context.stroke(
+                                    grid,
+                                    with: .color(Color.secondary.opacity(0.25)),
+                                    lineWidth: 0.7
+                                )
+                            } else {
+                                context.stroke(
+                                    grid,
+                                    with: .color(Color.secondary.opacity(0.22)),
+                                    style: StrokeStyle(lineWidth: 0.7, dash: [3, 3])
+                                )
+                            }
+                        }
+
+                        guard values.count >= 2 else { return }
+                        let count = values.count - 1
+                        let pts: [CGPoint] = values.enumerated().map { idx, v in
+                            let x = w * CGFloat(idx) / CGFloat(count)
+                            let ratio = min(max(Double(v) / yMax, 0), 1)
+                            let y = padTop + plotH * CGFloat(1.0 - ratio)
+                            return CGPoint(x: x, y: y)
+                        }
+
+                        var linePath = Path()
+                        linePath.move(to: pts[0])
+                        for i in 0..<(pts.count - 1) {
+                            let p0 = i > 0 ? pts[i - 1] : pts[0]
+                            let p1 = pts[i]
+                            let p2 = pts[i + 1]
+                            let p3 = (i + 2 < pts.count) ? pts[i + 2] : pts[pts.count - 1]
+                            let tension: CGFloat = 6.0
+                            let cp1 = CGPoint(
+                                x: p1.x + (p2.x - p0.x) / tension,
+                                y: min(max(p1.y + (p2.y - p0.y) / tension, padTop), padTop + plotH)
+                            )
+                            let cp2 = CGPoint(
+                                x: p2.x - (p3.x - p1.x) / tension,
+                                y: min(max(p2.y - (p3.y - p1.y) / tension, padTop), padTop + plotH)
+                            )
+                            linePath.addCurve(to: p2, control1: cp1, control2: cp2)
+                        }
+
+                        var areaPath = linePath
+                        areaPath.addLine(to: CGPoint(x: pts.last?.x ?? w, y: padTop + plotH))
+                        areaPath.addLine(to: CGPoint(x: pts.first?.x ?? 0, y: padTop + plotH))
+                        areaPath.closeSubpath()
+
+                        context.fill(
+                            areaPath,
+                            with: .linearGradient(
+                                Gradient(colors: [wechatGreen.opacity(0.55), wechatGreen.opacity(0.02)]),
+                                startPoint: CGPoint(x: 0, y: padTop),
+                                endPoint: CGPoint(x: 0, y: padTop + plotH)
+                            )
+                        )
+                        context.stroke(
+                            linePath,
+                            with: .color(wechatGreen),
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                        )
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer().frame(width: 34)
+                HStack(spacing: 0) {
+                    ForEach(Array(tickIdxs.enumerated()), id: \.offset) { pos, dataIdx in
+                        if pos > 0 {
+                            Spacer(minLength: 0)
+                        }
+                        if dataIdx < labels.count {
+                            Text(labels[dataIdx])
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
             }
         }
     }
@@ -4386,14 +4678,30 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
     @Published var activeItemId: String?
     @Published var loadingItemId: String?
 
-    private let synthesizer = AVSpeechSynthesizer()
+    private var _synthesizer: AVSpeechSynthesizer?
     private var avPlayer: AVPlayer?
-    private var endObserver: Any?
-    private var speakTask: Task<Void, Never>?
+    nonisolated(unsafe) private var endObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var speakTask: Task<Void, Never>?
 
     override init() {
         super.init()
-        synthesizer.delegate = self
+    }
+
+    deinit {
+        speakTask?.cancel()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let existing = _synthesizer {
+            return existing
+        }
+        let created = AVSpeechSynthesizer()
+        created.delegate = self
+        _synthesizer = created
+        return created
     }
 
     func toggleSpeak(item: GlobalSearchResultPayload, workspace: NativeWorkspace?) {
@@ -4461,7 +4769,7 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
             let utterance = AVSpeechUtterance(string: serverText ?? fallbackText)
             utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
             utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-            synthesizer.speak(utterance)
+            ensureSynthesizer().speak(utterance)
         }
     }
 
@@ -4476,20 +4784,20 @@ private final class SearchSpeechNarrator: NSObject, ObservableObject, AVSpeechSy
         }
         avPlayer?.pause()
         avPlayer = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        if let syn = _synthesizer, syn.isSpeaking || syn.isPaused {
+            syn.stopSpeaking(at: .immediate)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.activeItemId = nil
+        Task { @MainActor [weak self] in
+            self?.activeItemId = nil
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.activeItemId = nil
+        Task { @MainActor [weak self] in
+            self?.activeItemId = nil
         }
     }
 }

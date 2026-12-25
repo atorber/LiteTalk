@@ -2115,13 +2115,19 @@ extension NativeWorkspace {
         ]
         if let original = intent.quote {
             guard !syncing, original.key.threadID == intent.confirmedRecipient,
-                  inbox?.quoteOriginal(original.key) == original else { return .notSubmitted }
+                  var expected = inbox?.quoteOriginal(original.key) else { return .notSubmitted }
+            if let partial = original.partialText, !partial.isEmpty {
+                guard expected.body.contains(partial), partial != expected.body else { return .notSubmitted }
+                expected.partialText = partial
+            }
+            guard expected == original else { return .notSubmitted }
             var quote: [String: Any] = [
                 "thread": original.key.threadID, "server_id": original.key.serverOrLocalID,
                 "body": original.body, "sent_at": original.sentAt, "outgoing": original.outgoing,
                 "message_type": original.messageType,
             ]
             if let sender = original.groupSenderID { quote["group_sender"] = sender }
+            if let partial = original.partialText, !partial.isEmpty { quote["partial_text"] = partial }
             command["quote"] = quote
         }
         if isScoped { activeScopedSends += 1 }
@@ -2172,6 +2178,11 @@ extension NativeWorkspace {
         if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
             control["quote_server_id"] = qid
             control["quote_created_at"] = qts
+            if let qbody = intent.quoteBody, !qbody.isEmpty,
+               let qpartial = intent.quotePartialText, !qpartial.isEmpty {
+                control["quote_body"] = qbody
+                control["quote_partial_text"] = qpartial
+            }
         }
         if let original = intent.picture.original {
             guard !syncing, activeScopedSends == 0, diskFileSignal == nil,
@@ -2637,6 +2648,11 @@ extension NativeWorkspace {
         if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
             control["quote_server_id"] = qid
             control["quote_created_at"] = qts
+            if let qbody = intent.quoteBody, !qbody.isEmpty,
+               let qpartial = intent.quotePartialText, !qpartial.isEmpty {
+                control["quote_body"] = qbody
+                control["quote_partial_text"] = qpartial
+            }
         }
         if let original = intent.video.original {
             guard !syncing, activeScopedSends == 0, diskFileSignal == nil,
@@ -2735,6 +2751,11 @@ extension NativeWorkspace {
                 if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
                     control["quote_server_id"] = qid
                     control["quote_created_at"] = qts
+                    if let qbody = intent.quoteBody, !qbody.isEmpty,
+                       let qpartial = intent.quotePartialText, !qpartial.isEmpty {
+                        control["quote_body"] = qbody
+                        control["quote_partial_text"] = qpartial
+                    }
                 }
                 return control
             }(), binary: .voice(intent.voice))
@@ -3073,6 +3094,11 @@ extension NativeWorkspace {
                 if let qid = intent.quoteServerID, !qid.isEmpty, let qts = intent.quoteCreatedAt, qts > 0 {
                     control["quote_server_id"] = qid
                     control["quote_created_at"] = qts
+                    if let qbody = intent.quoteBody, !qbody.isEmpty,
+                       let qpartial = intent.quotePartialText, !qpartial.isEmpty {
+                        control["quote_body"] = qbody
+                        control["quote_partial_text"] = qpartial
+                    }
                 }
                 return control
             }(), binary: .sticker(intent.sticker))

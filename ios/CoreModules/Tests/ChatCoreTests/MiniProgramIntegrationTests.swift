@@ -454,6 +454,125 @@ final class MiniProgramIntegrationTests: XCTestCase {
         XCTAssertNil(resolve(mtSvc, [nil, "   "], .service))
     }
 
+    func testComponentPairBatchToleratesMissingComponentAndLargeBatches() {
+        let paths = [
+            "pages/common/transfer-entrance/transfer-entrance.common.js",
+            "pages/common/transfer-entrance/transfer-entrance.appservice.js",
+            "pages/common/__plugin__/wxplug/comp$1.common.js",
+            "pages/common/__plugin__/wxplug/comp$1.appservice.js",
+            "pages/common/components/empty-common.common.js",
+            "pages/common/components/empty-common.appservice.js",
+        ]
+        XCTAssertTrue(MiniProgramScriptBatch.isComponentPairBatch(paths, layer: .service))
+        XCTAssertFalse(MiniProgramScriptBatch.isComponentPairBatch(["good.js", "missing.js"], layer: .service))
+
+        let resolved = MiniProgramScriptBatch.resolveComponentPairs(
+            paths,
+            sources: [nil, "Page({})", nil, nil, "", "Component({})"],
+            layer: .service
+        )
+        XCTAssertEqual(
+            resolved.scripts.map { $0.0 },
+            [
+                "pages/common/transfer-entrance/transfer-entrance.appservice.js",
+                "pages/common/components/empty-common.appservice.js",
+            ]
+        )
+        XCTAssertEqual(resolved.missingPairs, ["pages/common/__plugin__/wxplug/comp$1.appservice.js"])
+        XCTAssertTrue(MiniProgramScriptBatch.isExpectedMissingComponentPair("pages/common/__plugin__/wxplug/comp$1.appservice.js"))
+
+        // Batches exceeding 256 files (>128 component pairs) must still validate and resolve.
+        var bigPaths: [String] = []
+        var bigSources: [String?] = []
+        for idx in 0..<150 {
+            bigPaths.append("pages/common/c\(idx).common.js")
+            bigPaths.append("pages/common/c\(idx).appservice.js")
+            bigSources.append(nil)
+            bigSources.append("Component({})")
+        }
+        XCTAssertEqual(bigPaths.count, 300)
+        XCTAssertTrue(MiniProgramScriptBatch.isComponentPairBatch(bigPaths, layer: .service))
+        let bigResolved = MiniProgramScriptBatch.resolveComponentPairs(bigPaths, sources: bigSources, layer: .service)
+        XCTAssertEqual(bigResolved.scripts.count, 150)
+        XCTAssertTrue(bigResolved.missingPairs.isEmpty)
+    }
+
+    func testServiceRuntimeComponentBatchToleratesMissingAndBootstrapsSubPackage() async throws {
+        let done = expectation(description: "component batch finished")
+        var observed: [String: Any] = [:]
+        let runtime = MiniProgramServiceRuntime(
+            onInvoke: { event, paramsJSON, _, reply in
+                if event == "report",
+                   let data = paramsJSON.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    observed = obj
+                    done.fulfill()
+                }
+                reply("{}")
+                return nil
+            },
+            onPublishToView: { _, _, _ in },
+            readPackageTextSync: { path in
+                switch path {
+                case "/pages/common/common.app.js":
+                    return "globalThis.__subCommonLoaded = true;"
+                case "/pages/common/appservice.app.js":
+                    return "globalThis.__subAppLoaded = true;"
+                case "pages/common/transfer-entrance/transfer-entrance.appservice.js",
+                     "/pages/common/transfer-entrance/transfer-entrance.appservice.js":
+                    return "globalThis.__pageLoaded = (globalThis.__subCommonLoaded === true && globalThis.__subAppLoaded === true);"
+                default:
+                    return nil
+                }
+            },
+            readLibTextSync: { _ in nil }
+        )
+        defer { runtime.teardown() }
+
+        let cfg = #"{"isLazyLoad":true,"subPackages":[{"root":"pages/common"}]}"#
+        let ready = await runtime.boot(
+            wxConfigJSON: cfg,
+            serviceLibJS: "var WeixinJSBridge = {subscribeHandler:function(){},invokeCallbackHandler:function(){}};",
+            subContextLibJS: ""
+        )
+        XCTAssertTrue(ready)
+
+        runtime.evaluateOnMain("""
+        var js = WeixinJSContext;
+        var ret = js.loadJsFiles(1, JSON.stringify([
+            'pages/common/transfer-entrance/transfer-entrance.common.js',
+            'pages/common/transfer-entrance/transfer-entrance.appservice.js',
+            'pages/common/__plugin__/wxplug/missing.common.js',
+            'pages/common/__plugin__/wxplug/missing.appservice.js'
+        ]), 0);
+        WeixinJSCore.invokeHandler('report', JSON.stringify({
+            ret: ret,
+            subCommon: !!globalThis.__subCommonLoaded,
+            subApp: !!globalThis.__subAppLoaded,
+            pageLoaded: !!globalThis.__pageLoaded
+        }), 0);
+        """)
+        await fulfillment(of: [done], timeout: 3)
+        XCTAssertEqual(observed["ret"] as? Int, 1)
+        XCTAssertEqual(observed["subCommon"] as? Bool, true)
+        XCTAssertEqual(observed["subApp"] as? Bool, true)
+        XCTAssertEqual(observed["pageLoaded"] as? Bool, true)
+    }
+
+    func testWeappGetPhoneNumberOpenBusinessViewFallsBackToNativePhone() {
+        XCTAssertTrue(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone("weappGetPhoneNumber"))
+        XCTAssertFalse(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone("wxpayCouponUse"))
+        XCTAssertFalse(MiniProgramDualRuntimeCoordinator.shouldFallbackOpenBusinessViewToNativePhone(""))
+
+        let data = Data(MiniProgramDualRuntimeCoordinator.openBusinessViewNativePhoneFallbackJSON.utf8)
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let errMsg = obj?["errMsg"] as? String ?? ""
+        XCTAssertTrue(errMsg.hasPrefix("openBusinessView:fail"))
+        // WAServiceMainContext treats "openBusinessView:fail cancel" as user denial
+        // instead of falling back to WAWebview's native getPhoneNumber JSAPI.
+        XCTAssertNotEqual(errMsg, "openBusinessView:fail cancel")
+    }
+
     func testLazyCustomTabBarLoadsComponentBatch() async throws {
         // The custom tab is in the app entry, but its dependencies and the
         // selected page are all in separate chunks without common companions.

@@ -3765,7 +3765,7 @@ impl NativeSession {
         self.attempted_send.insert(intent.client_id);
         if let Some(foreground) = foreground {
             if let Some(outcome) = foreground
-                .send_sticker_with_quote(intent.recipient, &client_id, gif, quote)
+                .send_sticker_with_quote(intent.recipient, &client_id, gif, quote.clone())
                 .await
             {
                 return outcome;
@@ -7366,6 +7366,12 @@ impl NativeSession {
             .map_err(classify)?;
         if !meta.nickname.is_empty() || !meta.icon_url.is_empty() {
             if let Ok(mut guard) = self.wxa_peer_meta.lock() {
+                const MAX_WXA_PEER_META_ENTRIES: usize = 256;
+                if guard.len() >= MAX_WXA_PEER_META_ENTRIES && !guard.contains_key(peer) {
+                    if let Some(evict_key) = guard.keys().next().cloned() {
+                        guard.remove(&evict_key);
+                    }
+                }
                 guard.insert(peer.to_owned(), meta.clone());
             }
         }
@@ -13682,6 +13688,7 @@ mod tests {
             outgoing: false,
             group_sender: None,
             message_type: 1,
+            partial_text: None,
         };
         let approval = Arc::new(AtomicBool::new(true));
         let rt = runtime();

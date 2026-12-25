@@ -17,16 +17,7 @@ final class PiliImageCache {
         cache.totalCostLimit = 100 * 1024 * 1024
     }
 
-    func cached(_ rawURL: String) -> UIImage? {
-        cache.object(forKey: rawURL as NSString)
-    }
-
-    func clearCache() {
-        cache.removeAllObjects()
-    }
-
-    func load(_ rawURL: String) async -> UIImage? {
-        cache.totalCostLimit = max(32, min(512, PiliRuntimeConfigCache.shared.maxCacheSizeMB)) * 1024 * 1024
+    func normalizedKey(for rawURL: String) -> String {
         let qPct = PiliRuntimeConfigCache.shared.imageQualityPercent
         var normalized = PiliFormat.httpsURL(rawURL)
         if qPct < 100,
@@ -35,6 +26,33 @@ final class PiliImageCache {
            !normalized.hasSuffix(".gif") {
             normalized += "@\(max(30, qPct))q.webp"
         }
+        return normalized
+    }
+
+    static func bitmapCost(for image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            let bytes = cg.bytesPerRow * cg.height
+            if bytes > 0 { return bytes }
+        }
+        let scale = max(1.0, image.scale)
+        let pxW = image.size.width * scale
+        let pxH = image.size.height * scale
+        return max(1, Int(pxW * pxH * 4))
+    }
+
+    func cached(_ rawURL: String) -> UIImage? {
+        let key = normalizedKey(for: rawURL)
+        guard !key.isEmpty else { return nil }
+        return cache.object(forKey: key as NSString)
+    }
+
+    func clearCache() {
+        cache.removeAllObjects()
+    }
+
+    func load(_ rawURL: String) async -> UIImage? {
+        cache.totalCostLimit = max(32, min(512, PiliRuntimeConfigCache.shared.maxCacheSizeMB)) * 1024 * 1024
+        let normalized = normalizedKey(for: rawURL)
         guard !normalized.isEmpty, let url = URL(string: normalized) else { return nil }
         if let hit = cache.object(forKey: normalized as NSString) {
             return hit
@@ -59,7 +77,7 @@ final class PiliImageCache {
         let img = await task.value
         inFlight.removeValue(forKey: normalized)
         if let img {
-            cache.setObject(img, forKey: normalized as NSString, cost: Int(img.size.width * img.size.height * 4))
+            cache.setObject(img, forKey: normalized as NSString, cost: Self.bitmapCost(for: img))
         }
         return img
     }
@@ -95,7 +113,7 @@ struct PiliRemoteImage: View {
                 loadedKey = ""
                 return
             }
-            if let cached = PiliImageCache.shared.cached(PiliFormat.httpsURL(target)) {
+            if let cached = PiliImageCache.shared.cached(target) {
                 image = cached
                 loadedKey = target
                 return
@@ -124,6 +142,7 @@ final class PiliShutdownTimer {
     private(set) var mode: Mode = .off
     private(set) var remainingSeconds: Int = 0
     private var timerTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
     var onShouldStopPlayback: (() -> Void)?
 
     private init() {}
@@ -141,28 +160,38 @@ final class PiliShutdownTimer {
         }
     }
 
-    func setMode(_ newMode: Mode, stopAction: @escaping () -> Void) {
-        onShouldStopPlayback = stopAction
+    func setMode(_ newMode: Mode, stopAction: (() -> Void)? = nil) {
+        generation &+= 1
+        let token = generation
         timerTask?.cancel()
         timerTask = nil
         mode = newMode
         switch newMode {
         case .off:
             remainingSeconds = 0
+            onShouldStopPlayback = nil
         case .afterCurrentEpisode:
             remainingSeconds = 0
+            onShouldStopPlayback = stopAction
         case .minutes(let m):
             remainingSeconds = max(60, m * 60)
+            onShouldStopPlayback = stopAction
             timerTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard let self else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        return
+                    }
+                    guard let self, !Task.isCancelled, self.generation == token else { return }
                     if self.remainingSeconds > 1 {
                         self.remainingSeconds -= 1
                     } else {
                         self.remainingSeconds = 0
                         self.mode = .off
-                        self.onShouldStopPlayback?()
+                        let action = self.onShouldStopPlayback
+                        self.onShouldStopPlayback = nil
+                        action?()
                         break
                     }
                 }
@@ -172,17 +201,22 @@ final class PiliShutdownTimer {
 
     func handlePlaybackEndedIfNeeded(controller: PiliPlusPlayerController) -> Bool {
         guard mode == .afterCurrentEpisode else { return false }
+        generation &+= 1
         mode = .off
+        let action = onShouldStopPlayback
+        onShouldStopPlayback = nil
         controller.player.pause()
-        onShouldStopPlayback?()
+        action?()
         return true
     }
 
     func cancel() {
+        generation &+= 1
         timerTask?.cancel()
         timerTask = nil
         mode = .off
         remainingSeconds = 0
+        onShouldStopPlayback = nil
     }
 }
 
@@ -191,28 +225,55 @@ enum PiliVideoScreenshotExporter {
         guard let asset else {
             throw NSError(domain: "PiliScreenshot", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前视频流不支持截图"])
         }
+        final class FrameContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<CGImage, Error>?
+            init(_ cont: CheckedContinuation<CGImage, Error>) { self.cont = cont }
+            func resume(_ result: Result<CGImage, Error>) {
+                lock.lock()
+                let pending = cont
+                cont = nil
+                lock.unlock()
+                pending?.resume(with: result)
+            }
+        }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
         gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        let cgImage: CGImage = try await withCheckedThrowingContinuation { cont in
-            gen.generateCGImageAsynchronously(for: target) { image, _, err in
-                if let image {
-                    cont.resume(returning: image)
-                } else {
-                    cont.resume(throwing: err ?? NSError(domain: "PiliScreenshot", code: -2, userInfo: [NSLocalizedDescriptionKey: "截取画面失败"]))
+        let cgImage: CGImage = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let gate = FrameContinuationGate(cont)
+                gen.generateCGImageAsynchronously(for: target) { image, _, err in
+                    if let image {
+                        gate.resume(.success(image))
+                    } else {
+                        gate.resume(.failure(err ?? NSError(domain: "PiliScreenshot", code: -2, userInfo: [NSLocalizedDescriptionKey: "截取画面失败"])))
+                    }
                 }
             }
+        } onCancel: {
+            gen.cancelAllCGImageGeneration()
         }
         let uiImage = UIImage(cgImage: cgImage)
         guard let data = uiImage.pngData() else {
             throw NSError(domain: "PiliScreenshot", code: -3, userInfo: [NSLocalizedDescriptionKey: "图片编码失败"])
         }
         let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pili_shot_\(Int(Date().timeIntervalSince1970)).png")
-        try data.write(to: outURL)
+            .appendingPathComponent("pili_shot_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6)).png")
+        try data.write(to: outURL, options: .atomic)
         return outURL
+    }
+
+    static func cleanupTempFile(_ url: URL?) {
+        guard let url else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.path
+        let target = url.standardizedFileURL
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/"
+        guard target.path.hasPrefix(prefix), target.lastPathComponent.hasPrefix("pili_shot_") else { return }
+        try? fm.removeItem(at: target)
     }
 }
 
@@ -229,7 +290,13 @@ final class PiliPlusPlayerController {
         let duration: Double
     }
 
-    let player = AVPlayer()
+    @ObservationIgnored nonisolated(unsafe) private var _player: AVPlayer?
+    var player: AVPlayer {
+        if let existing = _player { return existing }
+        let created = AVPlayer()
+        _player = created
+        return created
+    }
     var isPlaying = false
     var isBuffering = true
     var currentSeconds: Double = 0
@@ -295,11 +362,22 @@ final class PiliPlusPlayerController {
     private(set) var allDanmaku: [PiliDanmakuItem] = []
     private var nextDanmakuIndex = 0
     private var trackBusyUntil: [Date] = Array(repeating: .distantPast, count: 8)
-    private var timeObserver: Any?
-    private var statusObservation: NSKeyValueObservation?
-    private var controlObservation: NSKeyValueObservation?
-    private var endObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var timeObserver: Any?
+    @ObservationIgnored nonisolated(unsafe) private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored nonisolated(unsafe) private var controlObservation: NSKeyValueObservation?
+    @ObservationIgnored nonisolated(unsafe) private var endObserver: NSObjectProtocol?
     private var isScrubbing = false
+
+    deinit {
+        if let timeObserver, let existingPlayer = _player {
+            existingPlayer.removeTimeObserver(timeObserver)
+        }
+        statusObservation?.invalidate()
+        controlObservation?.invalidate()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
 
     func configure(
         stream: PiliPlayStream,
@@ -640,21 +718,32 @@ final class PiliPlusPlayerController {
         cleanupObservers()
         if sponsorMuted {
             isMuted = mutedBeforeSponsor
-            player.isMuted = mutedBeforeSponsor
+            _player?.isMuted = mutedBeforeSponsor
             sponsorMuted = false
         }
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        if let existingPlayer = _player {
+            existingPlayer.pause()
+            existingPlayer.replaceCurrentItem(with: nil)
+            PiliAudioSessionCoordinator.shared.deactivatePlayback(for: existingPlayer)
+        }
         activeDanmaku.removeAll()
+        allDanmaku.removeAll()
+        nextDanmakuIndex = 0
+        availableSubtitles.removeAll()
         subtitleCues.removeAll()
+        chapters.removeAll()
+        videoshot = nil
+        energyBuckets.removeAll()
+        liveSuperChats.removeAll()
         sponsorSegments.removeAll()
         activeSponsorPrompt = nil
         activePOISegment = nil
+        onPlaybackEnded = nil
     }
 
     private func cleanupObservers() {
         if let timeObserver {
-            player.removeTimeObserver(timeObserver)
+            _player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
         }
         statusObservation?.invalidate()
@@ -1231,7 +1320,12 @@ struct PiliPlusPlayerView: View {
         }
         .sheet(item: Binding(
             get: { gifExportURL.map { PiliIdentifiedURL(url: $0) } },
-            set: { if $0 == nil { gifExportURL = nil } }
+            set: {
+                if $0 == nil {
+                    PiliVideoGIFExporter.cleanupTempFile(gifExportURL)
+                    gifExportURL = nil
+                }
+            }
         )) { item in
             PiliActivityShareSheet(items: [item.url])
         }
@@ -1249,6 +1343,12 @@ struct PiliPlusPlayerView: View {
                 onNextEpisode: onNextEpisode,
                 onSendDanmaku: onSendDanmaku
             )
+        }
+        .onDisappear {
+            if !showFullscreen {
+                PiliVideoGIFExporter.cleanupTempFile(gifExportURL)
+                gifExportURL = nil
+            }
         }
     }
 
@@ -1309,6 +1409,9 @@ struct PiliPlusPlayerView: View {
                                 from: controller.player.currentItem?.asset,
                                 startSeconds: controller.currentSeconds
                             )
+                            if let prev = gifExportURL, prev != url {
+                                PiliVideoGIFExporter.cleanupTempFile(prev)
+                            }
                             gifExportURL = url
                         } catch {
                             flashSeekHint("当前流暂不支持截取 GIF")
@@ -2242,6 +2345,8 @@ private struct PiliPlusFullscreenPlayerView: View {
         .onDisappear {
             controller.isLocked = false
             PiliOrientationManager.exitFullscreen()
+            PiliVideoScreenshotExporter.cleanupTempFile(screenshotURL)
+            screenshotURL = nil
         }
         .onChange(of: controller.currentSeconds) { _, newSec in
             if settings.snapshot.autoExitFullscreen,
@@ -2270,7 +2375,12 @@ private struct PiliPlusFullscreenPlayerView: View {
         }
         .sheet(item: Binding(
             get: { screenshotURL.map { PiliIdentifiedURL(url: $0) } },
-            set: { if $0 == nil { screenshotURL = nil } }
+            set: {
+                if $0 == nil {
+                    PiliVideoScreenshotExporter.cleanupTempFile(screenshotURL)
+                    screenshotURL = nil
+                }
+            }
         )) { item in
             PiliActivityShareSheet(items: [item.url])
         }
@@ -2383,6 +2493,9 @@ private struct PiliPlusFullscreenPlayerView: View {
                                     from: controller.player.currentItem?.asset,
                                     at: controller.currentSeconds
                                 )
+                                if let prev = screenshotURL, prev != url {
+                                    PiliVideoScreenshotExporter.cleanupTempFile(prev)
+                                }
                                 screenshotURL = url
                             } catch {
                                 flashSeekHint(error.localizedDescription)
@@ -2460,11 +2573,11 @@ private struct PiliPlusFullscreenPlayerView: View {
                         }
                     }
                     Section("定时关闭") {
-                        Button("关闭定时") { shutdownTimer.setMode(.off) { controller.player.pause() } }
-                        Button("播完本集后停止") { shutdownTimer.setMode(.afterCurrentEpisode) { controller.player.pause() } }
+                        Button("关闭定时") { shutdownTimer.setMode(.off) }
+                        Button("播完本集后停止") { shutdownTimer.setMode(.afterCurrentEpisode) { [weak controller] in controller?.player.pause() } }
                         ForEach([15, 30, 45, 60], id: \.self) { mins in
                             Button("\(mins) 分钟后停止") {
-                                shutdownTimer.setMode(.minutes(mins)) { controller.player.pause() }
+                                shutdownTimer.setMode(.minutes(mins)) { [weak controller] in controller?.player.pause() }
                             }
                         }
                     }

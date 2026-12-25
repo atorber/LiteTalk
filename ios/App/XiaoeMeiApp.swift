@@ -51,7 +51,10 @@ struct XiaoeMeiApp: App {
     private static let offlineUITest = false
     #endif
 
-    init() { PrivateThread.clearTemporary() }
+    init() {
+        PrivateThread.clearTemporary()
+        XiaoeMeiSharedBridge.pruneStaleShareImages()
+    }
 
     private static func makeInbox() -> DemoStore {
         #if OFFLINE_UI_TEST_HOST
@@ -714,6 +717,8 @@ private struct RootView: View {
     @State private var groupVoiceInviteRoute: GroupVoiceInviteRoute?
     @State private var rosterRoute: CallRosterRoute?
     @State private var videoPresentation = VideoCallPresentation()
+    @State private var voiceMinimizedCallID: String?
+    @State private var incomingMinimizedCallID: String?
     @State private var messageNoticeRoute: MessageNoticeRoute?
     @State private var quickReplyRoute: QuickReplyRoute?
     @State private var deepLinkRouter = XiaoeMeiDeepLinkRouter.shared
@@ -773,7 +778,7 @@ private struct RootView: View {
     }
 
     private var presentedVideoID: String? {
-        guard let native, let call = native.voiceDisplay, call.video, call.phase == .ready,
+        guard let native, let call = native.voiceDisplay, call.video, !call.switchedToVoiceOnly, call.phase == .ready,
               scenePhase == .active || native.pictureInPictureCallID == call.id ||
                 native.backgroundPictureInPictureCallID == call.id else { return nil }
         return call.id
@@ -781,6 +786,29 @@ private struct RootView: View {
 
     private var videoLayout: VideoCallPresentation.Mode {
         videoPresentation.layout(for: presentedVideoID)
+    }
+
+    private var showsFullscreenVoiceCall: Bool {
+        guard scenePhase == .active, let call = native?.voiceDisplay,
+              presentedVideoID == nil else { return false }
+        return voiceMinimizedCallID != call.id
+    }
+
+    private var showsFloatingVoicePill: Bool {
+        guard scenePhase == .active, let call = native?.voiceDisplay,
+              presentedVideoID == nil else { return false }
+        return voiceMinimizedCallID == call.id
+    }
+
+    private var showsFullscreenIncomingCall: Bool {
+        guard scenePhase == .active, let native,
+              native.voiceDisplay == nil,
+              let notice = native.incomingCallNotice else { return false }
+        return incomingMinimizedCallID != notice.id
+    }
+
+    private var hidesBackgroundWorkspace: Bool {
+        videoLayout == .fullscreen || showsFullscreenVoiceCall || showsFullscreenIncomingCall
     }
 
     private var rosterCallID: String? {
@@ -791,16 +819,20 @@ private struct RootView: View {
 
     var body: some View {
         workspaceTabs
-            .allowsHitTesting(videoLayout != .fullscreen)
-            .accessibilityHidden(videoLayout == .fullscreen)
+            .allowsHitTesting(!hidesBackgroundWorkspace)
+            .accessibilityHidden(hidesBackgroundWorkspace)
             .overlay(alignment: .top) {
                 ForcePushBannerOverlay { peer in
                     openPeerConversation(peer)
                 }
             }
             .overlay(alignment: .bottomTrailing) { videoPresentationOverlay }
+            .overlay { fullscreenVoiceAndIncomingOverlay }
             .onChange(of: presentedVideoID, initial: true) { _, current in
                 videoPresentation.observe(current)
+                if let current, voiceMinimizedCallID != current {
+                    videoPresentation.select(.fullscreen, for: current, currentID: current)
+                }
             }
             .sheet(item: $groupVoiceInviteRoute) { route in
                 if let native, let inbox = native.inbox, ObjectIdentifier(inbox) == route.inbox,
@@ -1062,6 +1094,57 @@ private struct RootView: View {
     }
 
     @ViewBuilder
+    private var fullscreenVoiceAndIncomingOverlay: some View {
+        if let native {
+            if showsFullscreenVoiceCall, let call = native.voiceDisplay {
+                WeChatVoiceCallView(
+                    native: native,
+                    call: call,
+                    minimize: { voiceMinimizedCallID = call.id },
+                    roster: rosterCallID == call.id ? { openCallRoster(call.id) } : nil,
+                    invite: native.groupVoiceInviteChat != nil ? { inviteToActiveGroup(call, native: native) } : nil
+                )
+                .transition(.opacity)
+                .zIndex(50)
+            } else if showsFloatingVoicePill, let call = native.voiceDisplay {
+                WeChatFloatingVoicePill(call: call) {
+                    voiceMinimizedCallID = nil
+                }
+                .zIndex(45)
+            } else if showsFullscreenIncomingCall, let notice = native.incomingCallNotice {
+                WeChatIncomingCallView(
+                    native: native,
+                    notice: notice,
+                    callerName: native.incomingCallName(notice),
+                    minimize: { incomingMinimizedCallID = notice.id },
+                    onAnswer: { answerIncomingDirectly(notice, native: native, preferVoiceOnly: false) },
+                    onAnswerVoiceOnly: { answerIncomingDirectly(notice, native: native, preferVoiceOnly: true) },
+                    onDecline: {
+                        Task { await native.declineIncomingCall(notice) }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(55)
+            }
+        }
+    }
+
+    private func answerIncomingDirectly(_ notice: ForegroundCallNotices.Notice, native: NativeWorkspace, preferVoiceOnly: Bool) {
+        if native.callMicAllowed {
+            native.answerIncomingVoice(notice, preferVoiceOnly: preferVoiceOnly)
+            return
+        }
+        Task {
+            await native.prepareCallMicrophone()
+            if native.callMicAllowed {
+                native.answerIncomingVoice(notice, preferVoiceOnly: preferVoiceOnly)
+            } else {
+                native.callActionNotice = AppLanguage.text("请先在系统设置允许使用麦克风。")
+            }
+        }
+    }
+
+    @ViewBuilder
     private var videoPresentationOverlay: some View {
         if let native, let call = native.voiceDisplay, call.id == presentedVideoID {
             switch videoLayout {
@@ -1114,7 +1197,11 @@ private struct RootView: View {
                 DiscoverTabView(store: inbox, native: workspace)
             }
             .tabItem { Label("发现", systemImage: "safari") }
-            .badge(native?.momentsFeed.interactionsState.unreadIds.count ?? 0)
+            .badge(
+                (native?.momentsFeed.interactionsState.unreadIds.count ?? 0) > 0
+                    ? Text("\(native?.momentsFeed.interactionsState.unreadIds.count ?? 0)")
+                    : (native?.momentsFeed.hasUnreadFriendFeed == true ? Text("•") : nil)
+            )
             .tag(WorkspaceTab.discover)
 
             PiliPlusTabView(store: liveInbox ?? store, workspace: native)
@@ -1148,42 +1235,49 @@ private struct RootView: View {
             if let native {
                 VStack(spacing: 4) {
                     if let display = native.voiceDisplay {
-                        if display.id == presentedVideoID, videoLayout == .docked, display.conference {
-                            ConferenceVideoStage(receiver: native.callVideoReceiver, playing: native.callHasPicture,
-                                rotated: native.callVideoRotated, choices: native.conferenceVideoChoices,
-                                selected: native.conferenceVideoFocus, unavailable: native.conferenceVideoUnavailable,
-                                select: native.focusConferenceVideo, camera: native.callCameraStatus,
-                                preview: native.callCameraPreview, toggleCamera: native.toggleCallCamera,
-                                onSwitchCamera: native.switchCallCamera)
-                            .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
-                        } else if display.id == presentedVideoID, videoLayout == .docked {
-                            LiveVideoStage(receiver: native.callVideoReceiver,
-                                           playing: native.callHasPicture, rotated: native.callVideoRotated,
-                                           camera: native.callCameraStatus, preview: native.callCameraPreview,
-                                           toggleCamera: native.toggleCallCamera,
-                                           onSwitchCamera: native.switchCallCamera)
-                            .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                        if display.id == presentedVideoID, videoLayout == .docked {
+                            if display.conference {
+                                ConferenceVideoStage(receiver: native.callVideoReceiver, playing: native.callHasPicture,
+                                    rotated: native.callVideoRotated, choices: native.conferenceVideoChoices,
+                                    selected: native.conferenceVideoFocus, unavailable: native.conferenceVideoUnavailable,
+                                    select: native.focusConferenceVideo, camera: native.callCameraStatus,
+                                    preview: native.callCameraPreview, toggleCamera: native.toggleCallCamera,
+                                    onSwitchCamera: native.switchCallCamera)
+                                .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                            } else {
+                                LiveVideoStage(receiver: native.callVideoReceiver,
+                                               playing: native.callHasPicture, rotated: native.callVideoRotated,
+                                               camera: native.callCameraStatus, preview: native.callCameraPreview,
+                                               toggleCamera: native.toggleCallCamera,
+                                               onSwitchCamera: native.switchCallCamera)
+                                .overlay(alignment: .topLeading) { inlineVideoControls(display.id) }
+                            }
+                            LiveVoiceBar(call: display, mute: native.toggleVoiceMute, end: native.endIncomingVoice,
+                                playback: { native.toggleCallPlayback(for: display.id) },
+                                roster: rosterCallID == display.id ? { openCallRoster(display.id) } : nil,
+                                invite: native.groupVoiceInviteChat == nil ? nil : {
+                                    inviteToActiveGroup(display, native: native)
+                                },
+                                speaker: { native.toggleCallSpeaker(for: display.id) })
                         }
-                        LiveVoiceBar(call: display, mute: native.toggleVoiceMute, end: native.endIncomingVoice,
-                            playback: { native.toggleCallPlayback(for: display.id) },
-                            roster: rosterCallID == display.id ? { openCallRoster(display.id) } : nil,
-                            invite: native.groupVoiceInviteChat == nil ? nil : {
-                                inviteToActiveGroup(display, native: native)
+                    } else if let notice = native.incomingCallNotice, incomingMinimizedCallID == notice.id {
+                        IncomingCallBanner(
+                            name: native.incomingCallName(notice),
+                            video: notice.video,
+                            ringtoneTitle: native.activeCallRingtone.map {
+                                $0.author.isEmpty ? $0.title : "\($0.title) - \($0.author)"
                             },
-                            speaker: { native.toggleCallSpeaker(for: display.id) })
-                    } else if let notice = native.incomingCallNotice {
-                        IncomingCallBanner(name: native.incomingCallName(notice), video: notice.video,
-                            answer: notice.canAnswer && native.voiceAnswerConfigured && native.callMicAllowed &&
+                            expand: { incomingMinimizedCallID = nil },
+                            answer: notice.canAnswer && native.voiceAnswerConfigured &&
                                 native.decliningCall == nil ? {
-                                    callConfirmation = .init(notice: notice, answer: true)
-                                    confirmCallAction = true
+                                    answerIncomingDirectly(notice, native: native, preferVoiceOnly: false)
                                 } : nil,
                             decline: notice.canDecline && native.decliningCall == nil ? {
-                                callConfirmation = .init(notice: notice, answer: false)
-                                confirmCallAction = true
-                            } : nil) {
-                                native.hideIncomingCallNotice(notice.id)
-                            }
+                                Task { await native.declineIncomingCall(notice) }
+                            } : nil
+                        ) {
+                            native.hideIncomingCallNotice(notice.id)
+                        }
                     } else if let notice = native.incomingConference {
                         let chat = native.conferenceChat(notice)
                         let name = chat.flatMap { item in native.inbox?.currentTitle(item) }
@@ -1303,6 +1397,10 @@ private struct RootView: View {
         }
         .onChange(of: native?.voiceDisplay?.id) { _, id in
             if groupVoiceInviteRoute?.id != id { groupVoiceInviteRoute = nil }
+            if voiceMinimizedCallID != id { voiceMinimizedCallID = nil }
+        }
+        .onChange(of: native?.incomingCallNotice?.id) { _, id in
+            if incomingMinimizedCallID != id { incomingMinimizedCallID = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
             guard let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
@@ -1546,6 +1644,14 @@ private struct ConversationInbox: View {
     var body: some View {
         let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let job = searchJob
+        let base = inboxBaseList(input: input, job: job)
+        let searchable = applySearchAndRefreshModifiers(to: base)
+        let synced = applySyncAndLifecycleModifiers(to: searchable, job: job)
+        let alerted = applyAlertsAndDialogs(to: synced)
+        return applyInboxSheets(to: alerted)
+    }
+
+    private func inboxBaseList(input: String, job: SearchJob?) -> some View {
         List {
             if input.isEmpty {
                 inboxRows
@@ -1567,237 +1673,260 @@ private struct ConversationInbox: View {
                                                 reconnecting: workspace?.messagesReconnecting == true,
                                                 offline: workspace?.directNetworkAvailable == false &&
                                                     workspace?.hasRetainedAuthorization == true))
-        .toolbar {
-            if store.totalAnyUnreadCount > 0 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        confirmMarkAllRead = true
-                    } label: {
-                        Label(AppLanguage.text("全部已读"), systemImage: "checkmark.circle")
-                    }
-                    .accessibilityLabel(AppLanguage.text("一键全部已读"))
+        .toolbar { inboxToolbarContent }
+    }
+
+    @ToolbarContentBuilder
+    private var inboxToolbarContent: some ToolbarContent {
+        if store.totalAnyUnreadCount > 0 {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    confirmMarkAllRead = true
+                } label: {
+                    Label(AppLanguage.text("全部已读"), systemImage: "checkmark.circle")
                 }
-            }
-            if let workspace {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        PendingTransfersPanel(store: store, workspace: workspace)
-                    } label: {
-                        Label("待处理转账", systemImage: "arrow.left.arrow.right.circle")
-                    }
-                    .disabled(workspace.inbox !== store || !store.hasOpenLiveInbox)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        if store.totalAnyUnreadCount > 0 {
-                            Button {
-                                confirmMarkAllRead = true
-                            } label: {
-                                Label(AppLanguage.text("全部标为已读"), systemImage: "checkmark.circle")
-                            }
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .scanner }
-                        } label: {
-                            Label(AppLanguage.text("扫一扫"), systemImage: "qrcode.viewfinder")
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .personalQR }
-                        } label: {
-                            Label(AppLanguage.text("我的二维码"), systemImage: "qrcode")
-                        }
-                        Button {
-                            DispatchQueue.main.async { activeInboxSheet = .newChat }
-                        } label: {
-                            Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
-                        }
-                        .disabled(workspace.connectedInboxLease(store: store) == nil)
-                        Divider()
-                        Button {
-                            DispatchQueue.main.async { showMiniProgramDrawer = true }
-                        } label: {
-                            Label(AppLanguage.text("小程序桌面"), systemImage: "app.dashed")
-                        }
-                        Button {
-                            DispatchQueue.main.async { showMiniProgramServiceBox = true }
-                        } label: {
-                            Label(AppLanguage.text("小程序客服"), systemImage: "headphones.circle")
-                        }
-                        Button {
-                            DispatchQueue.main.async {
-                                reportChatTarget = nil
-                                showReportSheet = true
-                            }
-                        } label: {
-                            Label(AppLanguage.text("投诉与举报"), systemImage: "exclamationmark.bubble")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                }
+                .accessibilityLabel(AppLanguage.text("一键全部已读"))
             }
         }
-        .searchable(text: $query, prompt: AppLanguage.text("搜索联系人、群聊、消息"))
-        .searchSuggestions {
-            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let workspace {
+            ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
-                    LocalMentionHistory(store: store, workspace: workspace) { chat, key in
-                        Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: key)
+                    PendingTransfersPanel(store: store, workspace: workspace)
+                } label: {
+                    Label("待处理转账", systemImage: "arrow.left.arrow.right.circle")
+                }
+                .disabled(workspace.inbox !== store || !store.hasOpenLiveInbox)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    if store.totalAnyUnreadCount > 0 {
+                        Button {
+                            confirmMarkAllRead = true
+                        } label: {
+                            Label(AppLanguage.text("全部标为已读"), systemImage: "checkmark.circle")
+                        }
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .scanner }
+                    } label: {
+                        Label(AppLanguage.text("扫一扫"), systemImage: "qrcode.viewfinder")
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .personalQR }
+                    } label: {
+                        Label(AppLanguage.text("我的二维码"), systemImage: "qrcode")
+                    }
+                    Button {
+                        DispatchQueue.main.async { activeInboxSheet = .newChat }
+                    } label: {
+                        Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
+                    }
+                    .disabled(workspace.connectedInboxLease(store: store) == nil)
+                    Divider()
+                    Button {
+                        DispatchQueue.main.async { showMiniProgramDrawer = true }
+                    } label: {
+                        Label(AppLanguage.text("小程序桌面"), systemImage: "app.dashed")
+                    }
+                    Button {
+                        DispatchQueue.main.async { showMiniProgramServiceBox = true }
+                    } label: {
+                        Label(AppLanguage.text("小程序客服"), systemImage: "headphones.circle")
+                    }
+                    Button {
+                        DispatchQueue.main.async {
+                            reportChatTarget = nil
+                            showReportSheet = true
+                        }
+                    } label: {
+                        Label(AppLanguage.text("投诉与举报"), systemImage: "exclamationmark.bubble")
                     }
                 } label: {
-                    Label(AppLanguage.text("群聊提及"), systemImage: "at.circle")
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "plus.circle")
                 }
             }
         }
-        .onChange(of: query) { _, newValue in
-            resetSearchPages()
-            if InboxSearchScope.term(newValue) == nil { searchScope = .all }
-        }
-        .onChange(of: searchScope) { _, _ in resetSearchPages() }
-        .onChange(of: categories) { _, _ in messageLimit = 20 }
-        .refreshable {
-            if let workspace {
-                if workspace.canRestoreFromForeground {
-                    await workspace.resume()
-                } else {
-                    await workspace.refresh()
-                }
-                await loadMetadata(retry: true)
-                await loadOnlineBanner()
-                await workspace.refreshPinnedStates(in: store, force: true)
-            } else {
-                store.refresh()
-            }
-        }
-        .confirmationDialog(
-            AppLanguage.text("将全部未读会话标为已读？"),
-            isPresented: $confirmMarkAllRead,
-            titleVisibility: .visible
-        ) {
-            Button(AppLanguage.text("全部标为已读")) {
-                _ = store.markAllRead(queueSync: workspace != nil)
-                workspace?.wakeForegroundSync()
-            }
-            Button(AppLanguage.text("取消"), role: .cancel) {}
-        }
-        .task {
-            workspace?.prioritizeDirectoryBusinessTypes(in: store)
-            await loadMetadata()
-            await loadOnlineBanner()
-            await workspace?.refreshPinnedStates(in: store, force: false)
-        }
-        .onChange(of: workspace?.phase) { _, phase in
-            Task {
-                await loadOnlineBanner()
-                if phase == .connected {
-                    await workspace?.refreshPinnedStates(in: store, force: false)
-                }
-            }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            guard newPhase == .active, let workspace, workspace.phase == .connected else { return }
-            Task { await workspace.refreshPinnedStates(in: store, force: false) }
-        }
-        .onChange(of: workspace?.syncing ?? false) { _, isSyncing in
-            guard !isSyncing, !store.pendingConversationMetadata().isEmpty else { return }
-            workspace?.prioritizeDirectoryBusinessTypes(in: store)
-            Task { await loadMetadata() }
-        }
-        .task(id: job) {
-            guard !Task.isCancelled else { return }
-            searchResult = nil
-            guard let job else { return }
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
-            guard !Task.isCancelled, searchJob == job, let value else { return }
-            searchResult = (job, value)
-        }
-        .alert(
-            AppLanguage.text("置顶状态"),
-            isPresented: Binding(
-                get: { pinNotice != nil },
-                set: { if !$0 { pinNotice = nil } }
-            )
-        ) {
-            Button(AppLanguage.text("知道了"), role: .cancel) { pinNotice = nil }
-        } message: {
-            Text(pinNotice ?? "")
-        }
-        .confirmationDialog(
-            confirmDeleteChat.map { "删除与「\(store.currentTitle($0))」的会话？" } ?? "删除会话？",
-            isPresented: Binding(
-                get: { confirmDeleteChat != nil },
-                set: { if !$0 { confirmDeleteChat = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let chat = confirmDeleteChat {
-                Button("删除会话并清理记录与媒体", role: .destructive) {
-                    confirmDeleteChat = nil
-                    Task { await performDeleteConversation(chat) }
-                }
-            }
-            Button(AppLanguage.text("取消"), role: .cancel) { confirmDeleteChat = nil }
-        } message: {
-            Text("将清除该会话的全部本机聊天记录及已保存的图片、视频、语音、文件等媒体缓存，此操作无法恢复。")
-        }
-        .alert(
-            AppLanguage.text("删除会话"),
-            isPresented: Binding(
-                get: { deleteNotice != nil },
-                set: { if !$0 { deleteNotice = nil } }
-            )
-        ) {
-            Button(AppLanguage.text("知道了"), role: .cancel) { deleteNotice = nil }
-        } message: {
-            Text(deleteNotice ?? "")
-        }
-        .sheet(item: $activeInboxSheet) { sheet in
-            switch sheet {
-            case .scanner:
-                UniversalQRScannerSheet(workspace: workspace, store: store)
-            case .personalQR:
-                PersonalQRCodeSheet(workspace: workspace)
-            case .newChat:
-                if let workspace {
-                    NavigationStack {
-                        NewConversationPanel(store: store, workspace: workspace)
+    }
+
+    private func applySearchAndRefreshModifiers<Content: View>(to content: Content) -> some View {
+        content
+            .searchable(text: $query, prompt: AppLanguage.text("搜索联系人、群聊、消息"))
+            .searchSuggestions {
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    NavigationLink {
+                        LocalMentionHistory(store: store, workspace: workspace) { chat, key in
+                            Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: key)
+                        }
+                    } label: {
+                        Label(AppLanguage.text("群聊提及"), systemImage: "at.circle")
+                            .font(.subheadline.weight(.semibold))
                     }
                 }
             }
-        }
-        .sheet(isPresented: $showMiniProgramDrawer) {
-            if let workspace {
-                MiniProgramDesktopDrawerView(workspace: workspace)
+            .onChange(of: query) { _, newValue in
+                resetSearchPages()
+                if InboxSearchScope.term(newValue) == nil { searchScope = .all }
             }
-        }
-        .sheet(isPresented: $showMiniProgramServiceBox) {
-            if let workspace {
-                MiniProgramServiceBoxView(workspace: workspace, store: store) { peer in
-                    showMiniProgramServiceBox = false
-                    servicePeerChat = store.chats.first(where: { $0.id == peer })
-                        ?? Chat(id: peer, title: peer, symbol: "person.fill", tint: 0, group: false)
+            .onChange(of: searchScope) { _, _ in resetSearchPages() }
+            .onChange(of: categories) { _, _ in messageLimit = 20 }
+            .refreshable {
+                if let workspace {
+                    if workspace.canRestoreFromForeground {
+                        await workspace.resume()
+                    } else {
+                        await workspace.refresh()
+                    }
+                    await loadMetadata(retry: true)
+                    await loadOnlineBanner()
+                    await workspace.refreshPinnedStates(in: store, force: true)
+                } else {
+                    store.refresh()
                 }
             }
-        }
-        .sheet(item: $servicePeerChat) { chat in
-            NavigationStack {
-                Conversation(chat: chat, store: store, native: workspace)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(AppLanguage.text("关闭")) { servicePeerChat = nil }
+    }
+
+    private func applySyncAndLifecycleModifiers<Content: View>(to content: Content, job: SearchJob?) -> some View {
+        content
+            .confirmationDialog(
+                AppLanguage.text("将全部未读会话标为已读？"),
+                isPresented: $confirmMarkAllRead,
+                titleVisibility: .visible
+            ) {
+                Button(AppLanguage.text("全部标为已读")) {
+                    _ = store.markAllRead(queueSync: workspace != nil)
+                    workspace?.wakeForegroundSync()
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) {}
+            }
+            .task {
+                workspace?.prioritizeDirectoryBusinessTypes(in: store)
+                await loadMetadata()
+                await loadOnlineBanner()
+                await workspace?.refreshPinnedStates(in: store, force: false)
+            }
+            .onChange(of: workspace?.phase) { _, phase in
+                Task {
+                    await loadOnlineBanner()
+                    if phase == .connected {
+                        await workspace?.refreshPinnedStates(in: store, force: false)
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active, let workspace, workspace.phase == .connected else { return }
+                Task { await workspace.refreshPinnedStates(in: store, force: false) }
+            }
+            .onChange(of: workspace?.syncing ?? false) { _, isSyncing in
+                guard !isSyncing, !store.pendingConversationMetadata().isEmpty else { return }
+                workspace?.prioritizeDirectoryBusinessTypes(in: store)
+                Task { await loadMetadata() }
+            }
+            .task(id: job) {
+                guard !Task.isCancelled else { return }
+                searchResult = nil
+                guard let job else { return }
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
+                guard !Task.isCancelled, searchJob == job, let value else { return }
+                searchResult = (job, value)
+            }
+    }
+
+    private func applyAlertsAndDialogs<Content: View>(to content: Content) -> some View {
+        let showPinNotice = Binding<Bool>(
+            get: { pinNotice != nil },
+            set: { if !$0 { pinNotice = nil } }
+        )
+        let showDeleteConfirm = Binding<Bool>(
+            get: { confirmDeleteChat != nil },
+            set: { if !$0 { confirmDeleteChat = nil } }
+        )
+        let showDeleteNotice = Binding<Bool>(
+            get: { deleteNotice != nil },
+            set: { if !$0 { deleteNotice = nil } }
+        )
+        let deleteTitle: String = confirmDeleteChat.map { "删除与「\(store.currentTitle($0))」的会话？" } ?? "删除会话？"
+        return content
+            .alert(
+                AppLanguage.text("置顶状态"),
+                isPresented: showPinNotice
+            ) {
+                Button(AppLanguage.text("知道了"), role: .cancel) { pinNotice = nil }
+            } message: {
+                Text(pinNotice ?? "")
+            }
+            .confirmationDialog(
+                deleteTitle,
+                isPresented: showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                if let chat = confirmDeleteChat {
+                    Button("删除会话并清理记录与媒体", role: .destructive) {
+                        confirmDeleteChat = nil
+                        Task { await performDeleteConversation(chat) }
+                    }
+                }
+                Button(AppLanguage.text("取消"), role: .cancel) { confirmDeleteChat = nil }
+            } message: {
+                Text("将清除该会话的全部本机聊天记录及已保存的图片、视频、语音、文件等媒体缓存，此操作无法恢复。")
+            }
+            .alert(
+                AppLanguage.text("删除会话"),
+                isPresented: showDeleteNotice
+            ) {
+                Button(AppLanguage.text("知道了"), role: .cancel) { deleteNotice = nil }
+            } message: {
+                Text(deleteNotice ?? "")
+            }
+    }
+
+    private func applyInboxSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $activeInboxSheet) { sheet in
+                switch sheet {
+                case .scanner:
+                    UniversalQRScannerSheet(workspace: workspace, store: store)
+                case .personalQR:
+                    PersonalQRCodeSheet(workspace: workspace)
+                case .newChat:
+                    if let workspace {
+                        NavigationStack {
+                            NewConversationPanel(store: store, workspace: workspace)
                         }
                     }
+                }
             }
-        }
-        .sheet(isPresented: $showReportSheet) {
-            ReportViolationSheet(
-                workspace: workspace,
-                targetTitle: reportChatTarget.map { store.currentTitle($0) },
-                targetID: reportChatTarget?.id
-            )
-        }
+            .sheet(isPresented: $showMiniProgramDrawer) {
+                if let workspace {
+                    MiniProgramDesktopDrawerView(workspace: workspace)
+                }
+            }
+            .sheet(isPresented: $showMiniProgramServiceBox) {
+                if let workspace {
+                    MiniProgramServiceBoxView(workspace: workspace, store: store) { peer in
+                        showMiniProgramServiceBox = false
+                        servicePeerChat = store.chats.first(where: { $0.id == peer })
+                            ?? Chat(id: peer, title: peer, symbol: "person.fill", tint: 0, group: false)
+                    }
+                }
+            }
+            .sheet(item: $servicePeerChat) { chat in
+                NavigationStack {
+                    Conversation(chat: chat, store: store, native: workspace)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(AppLanguage.text("关闭")) { servicePeerChat = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showReportSheet) {
+                ReportViolationSheet(
+                    workspace: workspace,
+                    targetTitle: reportChatTarget.map { store.currentTitle($0) },
+                    targetID: reportChatTarget?.id
+                )
+            }
     }
 
     @ViewBuilder
@@ -4632,15 +4761,14 @@ private struct ShareExtensionIntakeSheet: View {
     @State private var showMoments = false
     @State private var showFavorites = false
     @State private var statusNotice: String?
+    @State private var previewImage: UIImage?
 
     var body: some View {
         NavigationStack {
             List {
                 Section(AppLanguage.text("接收到的分享内容")) {
-                    if let path = payload.imagePath,
-                       let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                       let image = UIImage(data: data) {
-                        Image(uiImage: image)
+                    if let previewImage {
+                        Image(uiImage: previewImage)
                             .resizable()
                             .scaledToFit()
                             .frame(maxHeight: 200)
@@ -4650,7 +4778,7 @@ private struct ShareExtensionIntakeSheet: View {
                     if !text.isEmpty {
                         Text(text)
                             .font(.body)
-                    } else if payload.imagePath == nil {
+                    } else if previewImage == nil && XiaoeMeiSharedBridge.validatedSharedImageURL(for: payload.imagePath) == nil {
                         Text(AppLanguage.text("未检测到分享的文字、链接或图片内容。"))
                             .foregroundStyle(.secondary)
                     }
@@ -4739,6 +4867,18 @@ private struct ShareExtensionIntakeSheet: View {
                     }
                 }
             }
+            .task(id: payload.id) {
+                if let url = XiaoeMeiSharedBridge.validatedSharedImageURL(for: payload.imagePath) {
+                    previewImage = XiaoeMeiSharedBridge.downsampledPreviewImage(at: url)
+                } else {
+                    previewImage = nil
+                }
+            }
+            .onDisappear {
+                previewImage = nil
+                XiaoeMeiSharedBridge.removeSharedImage(at: payload.imagePath)
+                XiaoeMeiSharedBridge.pruneStaleShareImages()
+            }
         }
     }
 }
@@ -4805,6 +4945,7 @@ enum XiaoeMeiSharedBridge {
     static let appGroupID = "group.dev.agentwechat.xiaomei"
     static let widgetSnapshotFilename = "widget_snapshot.json"
     static let sharePayloadFilename = "pending_share_payload.json"
+    static let shareImagePrefix = "share_image_"
 
     static var sharedContainerURL: URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
@@ -4876,11 +5017,78 @@ enum XiaoeMeiSharedBridge {
         }
     }
 
+    static func validatedSharedImageURL(for rawPath: String?) -> URL? {
+        guard let rawPath, !rawPath.isEmpty else { return nil }
+        let candidate = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let container = sharedContainerURL.standardizedFileURL
+        let name = candidate.lastPathComponent
+        guard name.hasPrefix(shareImagePrefix),
+              name.hasSuffix(".jpg"),
+              candidate.deletingLastPathComponent().path == container.path,
+              FileManager.default.fileExists(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
+    static func downsampledPreviewImage(at url: URL, maxPixelSize: Int = 960) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL,
+            [kCGImageSourceShouldCache: false] as CFDictionary
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: max(128, maxPixelSize),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    static func removeSharedImage(at rawPath: String?) {
+        guard let validURL = validatedSharedImageURL(for: rawPath) else { return }
+        try? FileManager.default.removeItem(at: validURL)
+    }
+
+    static func pruneStaleShareImages(maxAge: TimeInterval = 24 * 3600, keeping keepPath: String? = nil) {
+        let fm = FileManager.default
+        let dir = sharedContainerURL
+        let keepStandardized = keepPath.flatMap { validatedSharedImageURL(for: $0)?.path }
+        let now = Date()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(shareImagePrefix), name.hasSuffix(".jpg") else { continue }
+            if let keepStandardized, url.standardizedFileURL.path == keepStandardized {
+                continue
+            }
+            if maxAge > 0,
+               let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(modDate) < maxAge {
+                continue
+            }
+            try? fm.removeItem(at: url)
+        }
+    }
+
     static func resolveSharePayload(queryItems: [String: String]) -> ShareIntakePayload {
         if let data = try? Data(contentsOf: sharePayloadURL),
            var diskPayload = try? JSONDecoder().decode(ShareIntakePayload.self, from: data) {
             try? FileManager.default.removeItem(at: sharePayloadURL)
             if diskPayload.mode == nil { diskPayload.mode = queryItems["mode"] }
+            diskPayload.imagePath = validatedSharedImageURL(for: diskPayload.imagePath)?.path
             return diskPayload
         }
         return ShareIntakePayload(
@@ -4888,7 +5096,7 @@ enum XiaoeMeiSharedBridge {
             title: queryItems["title"],
             text: queryItems["text"],
             urlString: queryItems["url"],
-            imagePath: queryItems["imagePath"]
+            imagePath: validatedSharedImageURL(for: queryItems["imagePath"])?.path
         )
     }
 }

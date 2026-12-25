@@ -257,6 +257,8 @@ final class LocalCallKitCoordinator: NSObject, CXProviderDelegate {
 struct IncomingCallBanner: View {
     let name: String
     let video: Bool
+    var ringtoneTitle: String? = nil
+    var expand: (() -> Void)? = nil
     let answer: (() -> Void)?
     let decline: (() -> Void)?
     let hide: () -> Void
@@ -268,20 +270,30 @@ struct IncomingCallBanner: View {
             Text(video ? AppLanguage.text("视频通话邀请") : AppLanguage.text("语音通话邀请"))
                 .font(.subheadline.weight(.semibold))
             Text(verbatim: name).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            if let ringtoneTitle, !ringtoneTitle.isEmpty {
+                Label(ringtoneTitle, systemImage: "music.note")
+                    .font(.caption2)
+                    .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                    .lineLimit(1)
+            }
             if answer == nil {
                 Text("当前不能接听").font(.footnote).foregroundStyle(.secondary)
             }
         } actions: { expanded in
             if let decline {
                 IncomingInvitationAction(title: "拒接", symbol: "phone.down",
-                                         hint: "先核对来电，不会立即拒接", emphasis: .destructive,
+                                         hint: "拒接当前来电", emphasis: .destructive,
                                          expanded: expanded, action: decline)
             }
             if let answer {
                 IncomingInvitationAction(title: "接听", symbol: video ? "video" : "phone",
-                                         hint: "先核对邀请，不会立即接听", emphasis: .primary,
+                                         hint: "接听当前来电", emphasis: .primary,
                                          expanded: expanded, action: answer)
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            expand?()
         }
     }
 }
@@ -464,8 +476,18 @@ struct LiveVoiceBar: View {
                     .font(.title2).foregroundStyle(.teal).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(call.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(call.statusTitle)
-                        .font(.caption).foregroundStyle(.secondary)
+                    if call.phase == .ready, let connectedAt = call.connectedAt {
+                        TimelineView(.periodic(from: connectedAt, by: 1)) { ctx in
+                            let secs = max(UInt32(ctx.date.timeIntervalSince(connectedAt).rounded(.down)), 0)
+                            let timer = CallHistorySummary.formatDuration(secs)
+                            Text(call.muted ? "\(timer) · \(AppLanguage.text("已静音"))" : timer)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(call.statusTitle)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if let summary = call.invitationSummary, summary.rejected > 0 || summary.unknown > 0 || summary.verificationRequired {
                         Text(summary.text).font(.caption2).foregroundStyle(.secondary)
                     }
@@ -874,108 +896,734 @@ struct FullscreenVideoCall: View {
     var onSwitchCamera: (() -> Void)? = nil
     @State private var pictureInPictureSource = CallPiPSource()
 
+    private var canSwitchToVoiceOnly: Bool {
+        !call.conference && call.video && !call.switchedToVoiceOnly && call.phase == .ready
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                VideoLayoutButton(title: AppLanguage.text("返回聊天并保留小窗"), systemImage: "chevron.left", action: minimize)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(call.name).font(.headline).lineLimit(1)
-                    Text(call.conference ? AppLanguage.text("群视频通话") : AppLanguage.text("视频通话"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 4)
-                VideoLayoutButton(title: AppLanguage.text("通话成员"), systemImage: "person.2", action: roster)
-                if AVPictureInPictureController.isPictureInPictureSupported() {
-                    VideoLayoutButton(title: AppLanguage.text("系统画中画"), systemImage: "pip.enter") {
-                        native.startSystemPictureInPicture(for: call.id, source: pictureInPictureSource.view)
-                    }
-                    .disabled(!native.canStartSystemPictureInPicture(for: call.id))
-                    .accessibilityHint("对方画面出现后可在其他 App 上方继续通话")
-                }
-                VideoLayoutButton(title: AppLanguage.text("退出全屏，恢复顶部视频"), systemImage: "arrow.down.right.and.arrow.up.left", action: dock)
-            }
-            .padding(.horizontal, 12)
+        ZStack {
+            Color.black.ignoresSafeArea()
+
             CallVideoViewport(native: native, call: call, pictureInPictureSource: pictureInPictureSource)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .overlay(alignment: .topTrailing) {
-                    VideoLayoutButton(
-                        title: call.conference
-                            ? (native.callRemoteVideoPaused ? AppLanguage.text("恢复接收群视频") : AppLanguage.text("暂停接收群视频"))
-                            : (native.callRemoteVideoPaused ? AppLanguage.text("恢复接收对方视频") : AppLanguage.text("暂停接收对方视频")),
-                        systemImage: native.callRemoteVideoPaused ? "play.fill" : "pause.fill"
-                    ) { native.toggleRemoteVideo(for: call.id) }
-                    .disabled(!native.canToggleRemoteVideo(for: call.id))
-                    .padding(12)
-                }
-                .overlay(alignment: .bottomTrailing) {
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.black.opacity(0.66), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 140)
+                Spacer()
+                LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 280)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            VStack(spacing: 12) {
+                topBar
+                HStack {
+                    Spacer()
                     if let preview = native.callCameraPreview, native.callCameraStatus == .on {
                         CameraPreviewSurface(preview: preview)
-                            .frame(width: 88, height: 115)
-                            .clipShape(RoundedRectangle(cornerRadius: 13))
-                            .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.6)) }
-                            .padding(12)
+                            .frame(width: 102, height: 142)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.35), lineWidth: 1)
+                            }
+                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if let onSwitchCamera {
+                                    onSwitchCamera()
+                                } else {
+                                    native.switchCallCamera()
+                                }
+                            }
                             .accessibilityLabel("本机镜头预览")
+                            .accessibilityHint("轻点翻转前后镜头")
                     }
                 }
-            if call.conference {
-                ConferenceVideoTabs(choices: native.conferenceVideoChoices, selected: native.conferenceVideoFocus,
-                                    select: native.focusConferenceVideo)
-                    .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
+
+                Spacer()
+
+                if call.conference {
+                    ConferenceVideoTabs(choices: native.conferenceVideoChoices, selected: native.conferenceVideoFocus,
+                                        select: native.focusConferenceVideo)
+                        .padding(.horizontal, 16)
+                }
+
+                videoControls
+                    .padding(.bottom, 18)
             }
-            callControls
+            .padding(.top, 6)
         }
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
-        .background(Color.black.ignoresSafeArea())
         .overlay(alignment: .top) {
             if let status = native.callActionNotice { CallResultToast(text: status) }
         }
         .accessibilityAction(.escape, minimize)
     }
 
-    private var callControls: some View {
+    private var topBar: some View {
         HStack(spacing: 8) {
-            control(call.speakerTitle, symbol: call.speakerSymbol) { native.toggleCallSpeaker(for: call.id) }
-            control(call.playbackAction, symbol: call.playbackSymbol) { native.toggleCallPlayback(for: call.id) }
-            control(call.muted ? AppLanguage.text("打开麦克风") : AppLanguage.text("静音麦克风"),
-                    symbol: call.muted ? "mic.slash.fill" : "mic.fill") {
-                if native.voiceDisplay?.id == call.id { native.toggleVoiceMute() }
+            Button(action: minimize) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 40)
+                    .background(.white.opacity(0.16), in: Circle())
             }
-            control(native.callCameraStatus.title, symbol: native.callCameraStatus == .on ? "video.fill" : "video.slash") {
-                if native.voiceDisplay?.id == call.id { native.toggleCallCamera() }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AppLanguage.text("返回聊天并保留小窗"))
+
+            Spacer(minLength: 4)
+
+            VStack(spacing: 2) {
+                Text(call.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                if call.phase == .ready, let connectedAt = call.connectedAt {
+                    TimelineView(.periodic(from: connectedAt, by: 1)) { ctx in
+                        let secs = max(UInt32(ctx.date.timeIntervalSince(connectedAt).rounded(.down)), 0)
+                        Text(CallHistorySummary.formatDuration(secs))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.84))
+                    }
+                } else {
+                    Text(call.conference ? AppLanguage.text("群视频通话") : AppLanguage.text("视频通话"))
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
             }
-            .disabled(native.callCameraStatus == .unavailable)
-            if native.callCameraStatus == .on {
-                control(AppLanguage.text("翻转镜头"), symbol: "camera.rotate.fill") {
-                    if let onSwitchCamera {
-                        onSwitchCamera()
-                    } else if native.voiceDisplay?.id == call.id {
-                        native.switchCallCamera()
+            .accessibilityElement(children: .combine)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                if call.conference {
+                    Button(action: roster) {
+                        Image(systemName: "person.2")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AppLanguage.text("通话成员"))
+                }
+                if let invite {
+                    Button(action: invite) {
+                        Image(systemName: "person.badge.plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AppLanguage.text("邀请群成员"))
+                }
+                if AVPictureInPictureController.isPictureInPictureSupported() {
+                    Button {
+                        native.startSystemPictureInPicture(for: call.id, source: pictureInPictureSource.view)
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!native.canStartSystemPictureInPicture(for: call.id))
+                    .accessibilityLabel(AppLanguage.text("系统画中画"))
+                }
+                Menu {
+                    Button(action: roster) {
+                        Label(AppLanguage.text("通话成员"), systemImage: "person.2")
+                    }
+                    Button(action: dock) {
+                        Label(AppLanguage.text("停靠到顶部"), systemImage: "arrow.up.to.line")
+                    }
+                    Button {
+                        native.toggleRemoteVideo(for: call.id)
+                    } label: {
+                        Label(native.callRemoteVideoPaused ? AppLanguage.text("恢复接收对方视频") : AppLanguage.text("暂停接收对方视频"),
+                              systemImage: native.callRemoteVideoPaused ? "play.fill" : "pause.fill")
+                    }
+                    .disabled(!native.canToggleRemoteVideo(for: call.id))
+                    Button(action: { native.toggleCallPlayback(for: call.id) }) {
+                        Label(call.playbackAction, systemImage: call.playbackSymbol)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(0.14), in: Circle())
+                }
+                .accessibilityLabel(AppLanguage.text("更多通话选项"))
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var videoControls: some View {
+        VStack(spacing: 18) {
+            if canSwitchToVoiceOnly || native.callCameraStatus == .on {
+                HStack(spacing: 14) {
+                    if canSwitchToVoiceOnly {
+                        Button {
+                            native.switchCallToVoiceOnly(for: call.id)
+                        } label: {
+                            Label(AppLanguage.text("切到语音通话"), systemImage: "phone.fill")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if native.callCameraStatus == .on {
+                        Button {
+                            if let onSwitchCamera {
+                                onSwitchCamera()
+                            } else if native.voiceDisplay?.id == call.id {
+                                native.switchCallCamera()
+                            }
+                        } label: {
+                            Label(AppLanguage.text("翻转镜头"), systemImage: "camera.rotate.fill")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
-            if let invite { control(AppLanguage.text("邀请群成员"), symbol: "person.badge.plus", action: invite) }
-            control(call.conference ? AppLanguage.text("离开群通话") : AppLanguage.text("结束通话"), symbol: "phone.down.fill", destructive: true) {
+
+            HStack(spacing: 34) {
+                WeChatCallCircleButton(
+                    title: call.muted ? AppLanguage.text("麦克风已关") : AppLanguage.text("麦克风已开"),
+                    symbol: call.muted ? "mic.slash.fill" : "mic.fill",
+                    style: call.muted ? .inactiveDark : .activeWhite
+                ) {
+                    if native.voiceDisplay?.id == call.id { native.toggleVoiceMute() }
+                }
+
+                WeChatCallCircleButton(
+                    title: call.speakerEnabled ? AppLanguage.text("扬声器已开") : AppLanguage.text("扬声器已关"),
+                    symbol: call.speakerEnabled ? "speaker.wave.3.fill" : "speaker.slash.fill",
+                    style: call.speakerEnabled ? .activeWhite : .inactiveDark
+                ) {
+                    native.toggleCallSpeaker(for: call.id)
+                }
+
+                WeChatCallCircleButton(
+                    title: native.callCameraStatus == .on ? AppLanguage.text("摄像头已开") : AppLanguage.text("摄像头已关"),
+                    symbol: native.callCameraStatus == .on ? "video.fill" : "video.slash.fill",
+                    style: native.callCameraStatus == .on ? .activeWhite : .inactiveDark,
+                    disabled: native.callCameraStatus == .unavailable
+                ) {
+                    if native.voiceDisplay?.id == call.id { native.toggleCallCamera() }
+                }
+            }
+
+            WeChatCallCircleButton(
+                title: call.conference ? AppLanguage.text("离开") : AppLanguage.text("挂断"),
+                symbol: "phone.down.fill",
+                style: .declineRed,
+                size: 68,
+                disabled: call.phase == .ending
+            ) {
                 if native.voiceDisplay?.id == call.id { native.endIncomingVoice() }
             }
         }
-        .padding(.vertical, 6)
+        .padding(.horizontal, 20)
+    }
+}
+
+// MARK: - Native WeChat iOS Call Screens & Floating Voice Pill
+
+@MainActor
+private struct WeChatCallBackdrop: View {
+    let native: NativeWorkspace
+    let peerID: String?
+    let fallbackName: String
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.08, green: 0.09, blue: 0.10)
+            if let chat = native.callPeerChat(for: peerID, fallbackName: fallbackName) {
+                Avatar(chat: chat, size: 220, store: native.inbox, workspace: native)
+                    .scaleEffect(2.4)
+                    .blur(radius: 48)
+                    .opacity(0.45)
+            }
+            LinearGradient(
+                colors: [.black.opacity(0.45), .black.opacity(0.72), .black.opacity(0.86)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+@MainActor
+private struct WeChatCallRingtonePill: View {
+    let info: ActiveCallRingtoneInfo
+
+    private var prefixText: String {
+        if info.isOutgoingPeerRing {
+            return info.isExclusive ? AppLanguage.text("好友专属彩铃") : AppLanguage.text("对方彩铃")
+        }
+        return info.isExclusive ? AppLanguage.text("朋友专属铃声") : AppLanguage.text("来电铃声")
     }
 
-    private func control(_ label: String, symbol: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+    private var detailText: String {
+        let song = info.author.isEmpty ? info.title : "\(info.title) - \(info.author)"
+        return "\(prefixText) · \(song)"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "music.note")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+            Text(detailText)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.white.opacity(0.14), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
+        }
+        .padding(.horizontal, 28)
+    }
+}
+
+private struct WeChatCallCircleButton: View {
+    enum Style {
+        case activeWhite, inactiveDark, acceptGreen, declineRed
+    }
+
+    let title: String
+    let symbol: String
+    let style: Style
+    var size: CGFloat = 64
+    var disabled: Bool = false
+    var busy: Bool = false
+    let action: () -> Void
+
+    private var fillColor: Color {
+        switch style {
+        case .activeWhite: .white
+        case .inactiveDark: .white.opacity(0.18)
+        case .acceptGreen: Color(red: 0.03, green: 0.76, blue: 0.38)
+        case .declineRed: Color(red: 0.98, green: 0.32, blue: 0.32)
+        }
+    }
+
+    private var iconColor: Color {
+        switch style {
+        case .activeWhite: .black
+        case .inactiveDark, .acceptGreen, .declineRed: .white
+        }
+    }
+
+    var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 44, height: 44)
-                .background(destructive ? Color.red : Color(white: 0.19), in: Circle())
-                .contentShape(Circle())
+            VStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(fillColor)
+                        .frame(width: size, height: size)
+                    if busy {
+                        ProgressView()
+                            .tint(iconColor)
+                    } else {
+                        Image(systemName: symbol)
+                            .font(.system(size: size * 0.38, weight: .semibold))
+                            .foregroundStyle(iconColor)
+                    }
+                }
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .disabled(disabled || busy)
+        .opacity(disabled && !busy ? 0.45 : 1)
+        .accessibilityLabel(title)
+    }
+}
+
+@MainActor
+struct WeChatIncomingCallView: View {
+    let native: NativeWorkspace
+    let notice: ForegroundCallNotices.Notice
+    let callerName: String
+    let minimize: () -> Void
+    let onAnswer: () -> Void
+    let onAnswerVoiceOnly: () -> Void
+    let onDecline: () -> Void
+
+    var body: some View {
+        ZStack {
+            WeChatCallBackdrop(native: native, peerID: notice.caller, fallbackName: callerName)
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button(action: minimize) {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AppLanguage.text("收起通话页面"))
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+
+                Spacer(minLength: 24)
+
+                VStack(spacing: 16) {
+                    if let chat = native.callPeerChat(for: notice.caller, fallbackName: callerName) {
+                        Avatar(chat: chat, size: 108, store: native.inbox, workspace: native)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                    } else {
+                        Image(systemName: "person.crop.square.fill")
+                            .font(.system(size: 84))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+
+                    Text(callerName)
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Text(notice.video ? AppLanguage.text("邀请你视频通话") : AppLanguage.text("邀请你语音通话"))
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.78))
+
+                    if let ringInfo = native.activeCallRingtone, !ringInfo.isOutgoingPeerRing {
+                        WeChatCallRingtonePill(info: ringInfo)
+                            .padding(.top, 6)
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                Spacer()
+
+                VStack(spacing: 28) {
+                    if notice.video && notice.canAnswer && native.voiceAnswerConfigured {
+                        Button(action: onAnswerVoiceOnly) {
+                            Label(AppLanguage.text("切到语音接听"), systemImage: "phone.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 78) {
+                        WeChatCallCircleButton(
+                            title: AppLanguage.text("挂断"),
+                            symbol: "phone.down.fill",
+                            style: .declineRed,
+                            size: 68,
+                            disabled: !notice.canDecline,
+                            busy: native.decliningCall == notice.id,
+                            action: onDecline
+                        )
+
+                        WeChatCallCircleButton(
+                            title: AppLanguage.text("接听"),
+                            symbol: notice.video ? "video.fill" : "phone.fill",
+                            style: .acceptGreen,
+                            size: 68,
+                            disabled: !(notice.canAnswer && native.voiceAnswerConfigured),
+                            action: onAnswer
+                        )
+                    }
+                }
+                .padding(.bottom, 42)
+            }
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+@MainActor
+struct WeChatVoiceCallView: View {
+    let native: NativeWorkspace
+    let call: VoiceCallDisplay
+    let minimize: () -> Void
+    let roster: (() -> Void)?
+    let invite: (() -> Void)?
+
+    private var cancelTitle: String {
+        if call.outgoing && (call.phase == .connecting || call.phase == .ringing) {
+            return AppLanguage.text("取消")
+        }
+        return call.conference ? AppLanguage.text("离开") : AppLanguage.text("挂断")
+    }
+
+    var body: some View {
+        ZStack {
+            WeChatCallBackdrop(
+                native: native,
+                peerID: call.directPeer ?? call.conferenceGroup,
+                fallbackName: call.name
+            )
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button(action: minimize) {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(AppLanguage.text("缩小为悬浮窗"))
+
+                    Spacer()
+
+                    if call.phase == .ready, let connectedAt = call.connectedAt {
+                        TimelineView(.periodic(from: connectedAt, by: 1)) { ctx in
+                            let secs = max(UInt32(ctx.date.timeIntervalSince(connectedAt).rounded(.down)), 0)
+                            Text(CallHistorySummary.formatDuration(secs))
+                                .font(.subheadline.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    } else {
+                        Text(call.conference ? AppLanguage.text("群语音通话") : AppLanguage.text("语音通话"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        if call.phase == .ready {
+                            Button {
+                                native.toggleCallPlayback(for: call.id)
+                            } label: {
+                                Image(systemName: call.playbackSymbol)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                                    .background(.white.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(call.playbackAction)
+                        }
+                        if let roster {
+                            Button(action: roster) {
+                                Image(systemName: "person.2")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                                    .background(.white.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(AppLanguage.text("通话成员"))
+                        }
+                        if let invite {
+                            Button(action: invite) {
+                                Image(systemName: "person.badge.plus")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                                    .background(.white.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(AppLanguage.text("邀请群成员"))
+                        }
+                        if call.phase != .ready && roster == nil && invite == nil {
+                            Color.clear.frame(width: 40, height: 40)
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+
+                Spacer(minLength: 24)
+
+                VStack(spacing: 16) {
+                    if let chat = native.callPeerChat(for: call.directPeer ?? call.conferenceGroup, fallbackName: call.name) {
+                        Avatar(chat: chat, size: 108, store: native.inbox, workspace: native)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                    } else {
+                        Image(systemName: call.conference ? "person.2.circle.fill" : "person.crop.square.fill")
+                            .font(.system(size: 84))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+
+                    Text(call.name)
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if call.phase == .ready, let connectedAt = call.connectedAt {
+                        TimelineView(.periodic(from: connectedAt, by: 1)) { ctx in
+                            let secs = max(UInt32(ctx.date.timeIntervalSince(connectedAt).rounded(.down)), 0)
+                            let timer = CallHistorySummary.formatDuration(secs)
+                            Text(call.muted ? "\(timer) · \(AppLanguage.text("麦克风已关"))" : timer)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.78))
+                        }
+                    } else {
+                        Text(call.statusTitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
+
+                    if call.outgoing && (call.phase == .connecting || call.phase == .ringing),
+                       let ringInfo = native.activeCallRingtone, ringInfo.isOutgoingPeerRing {
+                        WeChatCallRingtonePill(info: ringInfo)
+                            .padding(.top, 6)
+                    }
+
+                    if let summary = call.invitationSummary,
+                       summary.rejected > 0 || summary.unknown > 0 || summary.verificationRequired {
+                        Text(summary.text)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+
+                    if call.conference, let members = call.roster?.groupMembers, !members.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(members.prefix(12)) { member in
+                                    Text(native.callMemberName(member, for: call))
+                                        .font(.caption)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(.white.opacity(0.14), in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+
+                Spacer()
+
+                HStack(spacing: 34) {
+                    WeChatCallCircleButton(
+                        title: call.muted ? AppLanguage.text("麦克风已关") : AppLanguage.text("麦克风已开"),
+                        symbol: call.muted ? "mic.slash.fill" : "mic.fill",
+                        style: call.muted ? .inactiveDark : .activeWhite
+                    ) {
+                        native.toggleVoiceMute()
+                    }
+
+                    WeChatCallCircleButton(
+                        title: cancelTitle,
+                        symbol: "phone.down.fill",
+                        style: .declineRed,
+                        size: 68,
+                        disabled: call.phase == .ending
+                    ) {
+                        native.endIncomingVoice()
+                    }
+
+                    WeChatCallCircleButton(
+                        title: call.speakerEnabled ? AppLanguage.text("扬声器已开") : AppLanguage.text("扬声器已关"),
+                        symbol: call.speakerEnabled ? "speaker.wave.3.fill" : "ear.fill",
+                        style: call.speakerEnabled ? .activeWhite : .inactiveDark
+                    ) {
+                        native.toggleCallSpeaker(for: call.id)
+                    }
+                }
+                .padding(.bottom, 42)
+            }
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .overlay(alignment: .top) {
+            if let status = native.callActionNotice { CallResultToast(text: status) }
+        }
+        .accessibilityAction(.escape, minimize)
+    }
+}
+
+@MainActor
+struct WeChatFloatingVoicePill: View {
+    let call: VoiceCallDisplay
+    let expand: () -> Void
+
+    @State private var anchor = VideoCallPresentation.Anchor(side: .trailing, vertical: 0.22)
+    @GestureState private var drag = CGSize.zero
+
+    var body: some View {
+        GeometryReader { proxy in
+            let bounds = proxy.size
+            let pillSize = CGSize(width: 78, height: 84)
+            let minX = 14 + pillSize.width / 2
+            let maxX = max(minX, bounds.width - 14 - pillSize.width / 2)
+            let minY = 64 + pillSize.height / 2
+            let maxY = max(minY, bounds.height - 96 - pillSize.height / 2)
+            let baseX = anchor.side == .leading ? minX : maxX
+            let baseY = minY + (maxY - minY) * anchor.vertical
+            let currentX = min(maxX, max(minX, baseX + drag.width))
+            let currentY = min(maxY, max(minY, baseY + drag.height))
+
+            Button(action: expand) {
+                VStack(spacing: 6) {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+
+                    if call.phase == .ready, let connectedAt = call.connectedAt {
+                        TimelineView(.periodic(from: connectedAt, by: 1)) { ctx in
+                            let secs = max(UInt32(ctx.date.timeIntervalSince(connectedAt).rounded(.down)), 0)
+                            Text(CallHistorySummary.formatDuration(secs))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                        }
+                    } else {
+                        Text(AppLanguage.text("等待接听"))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color(red: 0.03, green: 0.76, blue: 0.38))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(width: pillSize.width, height: pillSize.height)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
+                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .position(x: currentX, y: currentY)
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($drag) { value, state, _ in state = value.translation }
+                    .onEnded { value in
+                        let finalX = min(maxX, max(minX, baseX + value.translation.width))
+                        let finalY = min(maxY, max(minY, baseY + value.translation.height))
+                        let nextSide: VideoCallPresentation.Anchor.Side = finalX < (minX + maxX) / 2 ? .leading : .trailing
+                        let nextVertical = maxY > minY ? (finalY - minY) / (maxY - minY) : anchor.vertical
+                        anchor = .init(side: nextSide, vertical: nextVertical)
+                    }
+            )
+            .accessibilityLabel(AppLanguage.text("恢复全屏语音通话"))
+        }
     }
 }
 
@@ -1146,12 +1794,41 @@ private extension CallCameraStatus {
 
 struct CallResultToast: View {
     let text: String
+
+    private var iconAndTint: (String, Color) {
+        if text.contains("中断") || text.contains("失败") || text.contains("未确认") {
+            return ("exclamationmark.triangle.fill", .orange)
+        }
+        if text.contains("忙线") || text.contains("拒绝") || text.contains("无应答") || text.contains("未接听") {
+            return ("phone.badge.xmark", .orange)
+        }
+        if text.contains("其他设备") {
+            return ("iphone.and.arrow.forward", .teal)
+        }
+        if text.contains("已挂断") || text.contains("已结束") || text.contains("已取消") {
+            return ("phone.down.fill", .secondary)
+        }
+        return ("phone.fill", Color(red: 0.03, green: 0.76, blue: 0.38))
+    }
+
     var body: some View {
-        Text(text).font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
-            .foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 16))
-            .padding(.horizontal, 20).padding(.top, 8)
-            .allowsHitTesting(false)
+        let (symbol, tint) = iconAndTint
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.subheadline.weight(.medium))
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.black.opacity(0.86), in: Capsule())
+        .shadow(color: .black.opacity(0.22), radius: 8, y: 4)
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .allowsHitTesting(false)
     }
 }
 
