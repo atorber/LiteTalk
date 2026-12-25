@@ -17,6 +17,8 @@ internal data class MiniProgramLaunchParams(
     val scene: Int = 1001,
     val chatPeerId: String? = null,
     val isBuiltInDemo: Boolean = false,
+    val referrerAppId: String? = null,
+    val referrerExtraData: String? = null,
 ) {
     fun toLaunchJson(accountUsername: String?, accountDisplayName: String?): JSONObject =
         JSONObject().apply {
@@ -33,6 +35,13 @@ internal data class MiniProgramLaunchParams(
             if (!accountUsername.isNullOrBlank()) put("accountUsername", accountUsername)
             if (!accountDisplayName.isNullOrBlank()) put("accountDisplayName", accountDisplayName)
             if (isBuiltInDemo) put("isBuiltInDemo", true)
+            if (!referrerAppId.isNullOrBlank()) {
+                val refObj = JSONObject().put("appId", referrerAppId)
+                if (!referrerExtraData.isNullOrBlank()) {
+                    runCatching { JSONObject(referrerExtraData) }.getOrNull()?.let { refObj.put("extraData", it) }
+                }
+                put("referrerInfo", refObj)
+            }
         }
 }
 
@@ -62,6 +71,13 @@ internal data class MiniProgramAssetPayload(
 internal object MiniProgramRuntime {
     const val VIRTUAL_HOST = "miniprogram.local"
     const val VIRTUAL_ORIGIN = "https://$VIRTUAL_HOST"
+
+    /** Matches iOS `MiniProgramDualRuntimeCoordinator` (Build 145) fallback for `weappGetPhoneNumber`. */
+    const val OPEN_BUSINESS_VIEW_NATIVE_PHONE_FALLBACK_JSON =
+        """{"errMsg":"openBusinessView:fail fallback to nativeGetPhone"}"""
+
+    fun shouldFallbackOpenBusinessViewToNativePhone(businessType: String): Boolean =
+        businessType == "weappGetPhoneNumber"
 
     val builtInDemos: List<MiniProgramDirectoryItem> = listOf(
         MiniProgramDirectoryItem(

@@ -79,9 +79,11 @@ internal object MediaSendRequests {
         imageGroupCount: Int? = null,
         quoteServerId: String? = null,
         quoteCreatedAt: Long? = null,
+        quoteBody: String? = null,
+        quotePartialText: String? = null,
     ): MediaSendControl = baseControl(
         operation, account, recipient, clientId, createdAt,
-        imageGroupId, imageGroupCount, quoteServerId, quoteCreatedAt,
+        imageGroupId, imageGroupCount, quoteServerId, quoteCreatedAt, quoteBody, quotePartialText,
     )
 
     fun voiceControl(
@@ -128,13 +130,15 @@ internal object MediaSendRequests {
         imageGroupCount: Int? = null,
         quoteServerId: String? = null,
         quoteCreatedAt: Long? = null,
+        quoteBody: String? = null,
+        quotePartialText: String? = null,
     ): MediaSendControl {
         if (seconds !in 1..MAX_VIDEO_SECONDS) {
             return MediaSendControl.Invalid(tr("视频时长需在 1..120 秒。"))
         }
         val base = baseControl(
             operation, account, recipient, clientId, createdAt,
-            imageGroupId, imageGroupCount, quoteServerId, quoteCreatedAt,
+            imageGroupId, imageGroupCount, quoteServerId, quoteCreatedAt, quoteBody, quotePartialText,
         )
         if (base !is MediaSendControl.Ok) return base
         return MediaSendControl.Ok(base.json.put("seconds", seconds))
@@ -151,6 +155,8 @@ internal object MediaSendRequests {
         imageGroupCount: Int?,
         quoteServerId: String?,
         quoteCreatedAt: Long?,
+        quoteBody: String? = null,
+        quotePartialText: String? = null,
     ): MediaSendControl {
         if (operation.isBlank()) return MediaSendControl.Invalid(tr("缺少操作标识。"))
         if (account.isBlank() || recipient.isBlank()) return MediaSendControl.Invalid(tr("缺少会话参数。"))
@@ -185,6 +191,12 @@ internal object MediaSendRequests {
             }
             json.put("quote_server_id", quoteServerId)
             json.put("quote_created_at", quoteCreatedAt)
+            if (!quoteBody.isNullOrEmpty() && !quotePartialText.isNullOrEmpty() &&
+                quotePartialText != quoteBody && quoteBody.contains(quotePartialText)
+            ) {
+                json.put("quote_body", quoteBody)
+                json.put("quote_partial_text", quotePartialText)
+            }
         }
         return MediaSendControl.Ok(json)
     }

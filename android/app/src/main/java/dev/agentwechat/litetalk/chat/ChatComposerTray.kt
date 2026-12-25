@@ -195,13 +195,15 @@ internal fun ChatComposerTray(
                                 prepared.originalTempFile,
                                 prepared.originalByteCount,
                                 prepared.originalSha256,
+                                pendingQuote,
                             )
                         } finally {
                             prepared.originalTempFile.delete()
                         }
                     } else {
-                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds)
+                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds, pendingQuote)
                     }
+                    onClearQuote()
                     onNotice(describeUploadReply(reply, if (useOriginal) "原画视频" else "视频"))
                 }
             } catch (_: Throwable) {
@@ -264,7 +266,8 @@ internal fun ChatComposerTray(
                         val reply = richHost.savePreparedSticker.invoke(preparedGif)
                         onNotice(describeUploadReply(reply, "收藏表情"))
                     } else {
-                        val reply = richHost.sendSticker(threadID, preparedGif)
+                        val reply = richHost.sendSticker(threadID, preparedGif, pendingQuote)
+                        onClearQuote()
                         onNotice(describeUploadReply(reply, "自定义表情"))
                     }
                 }
@@ -402,7 +405,8 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在编码并发送语音…"
                                 try {
-                                    val reply = richHost.sendVoice(threadID, pcm)
+                                    val reply = richHost.sendVoice(threadID, pcm, pendingQuote)
+                                    onClearQuote()
                                     onNotice(describeUploadReply(reply, "语音消息"))
                                 } catch (_: Throwable) {
                                     onNotice("语音发送未确认，请稍后重试。")
@@ -422,7 +426,8 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在发送表情…"
                                 try {
-                                    val reply = richHost.sendSticker(threadID, bytes)
+                                    val reply = richHost.sendSticker(threadID, bytes, pendingQuote)
+                                    onClearQuote()
                                     onNotice(describeUploadReply(reply, "表情"))
                                 } catch (_: Throwable) {
                                     onNotice("表情发送失败。")
@@ -857,7 +862,20 @@ private fun StickerPickerTray(
     var selectedTab by remember { mutableStateOf(0) } // 0=内置, 1=收藏, 2=商店
     var savedIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var packs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var installedPacks by remember { mutableStateOf<List<dev.agentwechat.litetalk.emojistore.EmojiStoreLocalPack>>(emptyList()) }
+    var showFullEmojiStore by remember { mutableStateOf(false) }
+    var storeReloadNonce by remember { mutableStateOf(0) }
     var loading by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val localStore = remember(ctx, richHost.account) {
+        dev.agentwechat.litetalk.emojistore.EmojiStoreLibrary(ctx.applicationContext.cacheDir, richHost.account)
+    }
+
+    LaunchedEffect(selectedTab, storeReloadNonce) {
+        if (selectedTab == 2) {
+            installedPacks = withContext(Dispatchers.IO) { runCatching { localStore.packs() }.getOrDefault(emptyList()) }
+        }
+    }
 
     val builtinStickers = remember {
         (0 until 12).mapNotNull { idx ->
@@ -934,6 +952,9 @@ private fun StickerPickerTray(
                 TextButton(onClick = onSaveCustomSticker) {
                     Text("收藏", style = type.footnote, color = colors.accent)
                 }
+            }
+            TextButton(onClick = { showFullEmojiStore = true }) {
+                Text("商店", style = type.footnote, color = colors.accent)
             }
             TextButton(onClick = onPickCustomSticker) {
                 Text("制作", style = type.footnote, color = colors.accent)
@@ -1038,9 +1059,11 @@ private fun StickerPickerTray(
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     }
-                } else if (packs.isEmpty()) {
+                } else if (installedPacks.isEmpty() && packs.isEmpty()) {
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        Text("暂无可浏览的表情商店专辑。", style = type.footnote, color = colors.secondaryText)
+                        TextButton(onClick = { showFullEmojiStore = true }) {
+                            Text("打开表情商店浏览并添加专辑", style = type.footnote, color = colors.accent)
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -1048,6 +1071,43 @@ private fun StickerPickerTray(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        items(installedPacks, key = { "local_${it.productId}" }) { localPack ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.cardBackground)
+                                    .clickable {
+                                        val first = localPack.items.firstOrNull() ?: return@clickable
+                                        scope.launch {
+                                            val bytes = withContext(Dispatchers.IO) {
+                                                runCatching { localStore.itemFile(localPack, first).readBytes() }.getOrNull()
+                                            }
+                                            if (bytes != null && bytes.isNotEmpty()) {
+                                                onSendSticker(bytes)
+                                            } else {
+                                                onNotice("读取本地表情文件失败。")
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(PyIcons.emoji, contentDescription = null, tint = colors.tintTeal, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    "${localPack.packName.ifBlank { localPack.productId }}（已安装 ${localPack.items.size}）",
+                                    style = type.body,
+                                    color = colors.primaryText,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton(onClick = { showFullEmojiStore = true }) {
+                                    Text("管理", style = type.caption, color = colors.accent)
+                                }
+                            }
+                        }
                         items(packs, key = { it.first }) { (packId, title) ->
                             Row(
                                 modifier = Modifier
@@ -1096,6 +1156,25 @@ private fun StickerPickerTray(
                     }
                 }
             }
+        }
+    }
+
+    if (showFullEmojiStore) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = {
+                showFullEmojiStore = false
+                storeReloadNonce++
+            },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            dev.agentwechat.litetalk.emojistore.EmojiStorePanel(
+                account = richHost.account,
+                call = richHost.callFeature,
+                onBack = {
+                    showFullEmojiStore = false
+                    storeReloadNonce++
+                },
+            )
         }
     }
 }

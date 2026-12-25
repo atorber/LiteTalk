@@ -12,19 +12,24 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring
+## Status: Shared Rust core (`agent-wechat` v4.14.0 / Build 145) & Batches 1–7 parity
 
-Updated 2026-12-19. Android independently connects through the shared Rust core.
-It now has a SQLite message timeline and cursor, text outbox and controlled durable
-drafts, local message search, read-only contacts/cloud favorites/Moments (including
-author pages), settings and account selection, inert rich-card text, explicit
-static-image/voice previews, and a bounded ordinary-file download/SAF export path.
-These are partial implementations; full iOS parity remains open. See the detailed
-[source and acceptance matrix](../docs/android/PARITY.md).
+Updated 2026-12-25. Android independently connects through the shared Rust core
+in `../rust/` and now implements Batches 1–7 of the iOS parity roadmap (see
+[`../ANDROID_IOS_PARITY_TODO.md`](../ANDROID_IOS_PARITY_TODO.md)):
 
-`assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
-current `androidTest` source tree (33 suites, 348 tests) has a device pass on
-Samsung RFCW70RX3VA:
+- **Messaging & sync**: Event-driven foreground push (`start_push` / `foreground_sync` / `foreground_heartbeat`), SQLite timeline & cursor, local message search, typing indicators, partial-text quoted replies across text, image, video, voice, and sticker messages (outgoing & incoming `embeddedQuote.partialText` display), recall & pat recall, forwarded-record nested avatars/media, conversation media shelf, batch export & Save to Gallery, `@me` mention history, OCR, and rich Markdown/LaTeX rendering.
+- **Media, Favorites & storage**: Multi-image sending (up to 9), original image & original video sending, hold-to-talk / slide-to-cancel voice recording with waveform, full Emoji Store (`EmojiStorePanel`, `EmojiStoreLibrary`, `StickerHost`) integrated in Me & the chat sticker tray, per-account LRU disk media cache (`AccountMediaCache`, 128 MiB / 512 items) with automatic prefetch, Moments & Cloud Favorites media viewing, rich-block cloud note editing, `FavoriteCatalogScreen` tag catalog management, and device-only `LocalFavoritesScreen` + chat multi-select `ChatRecordFavoriteDialog`.
+- **Calls & RingBack**: Incoming `callEvents` wiring (including legacy type-50 VoIP voice calls via Rust `call_voice/legacy.rs`), 1:1 HD 720p@24fps video uplink (with 480p@15fps fallback; group conferences stay 480p@15fps), multi-party conference calls (`create_conference` / `join_conference`, 7 conference video FFI hooks & audio preview), call diagnostics, Care Quick Call direct dialing (`CareQuickCallPanel`), and persisted per-account / friend-exclusive RingBack interval playback (`RingBackManager`).
+- **Contacts, Moments, Services & Discover**: Incremental contact sync, Pinyin initial search, New Friends requests & badges, Moments unread dot & `momentFeedRead` / `momentsPending` sync, full `MeServicesPanel` (WeRun, Red Packet Covers, Invoice Titles, Subscribe Messages, Care Quick Call), full `TopStoryPanel` & `GlobalSearchPanel`, Camera2 + ZXing QR scanner, Channels streaming/cover loading, Ting foreground playback service (`TingPlaybackService`), Nearby People & Shake, Mini Program runtime (`miniprogram_attr_*`, page stack, child Mini Program launch stack with `referrerInfo`, `navigateToMiniProgram` / `openEmbeddedMiniProgram` / `navigateBackMiniProgram`, `openBusinessView` with Build 145 `weappGetPhoneNumber` fallback), PiliPlus (Bilibili) tab with Canvas danmaku, location picker / live location sharing, profile & multi-device management, desktop AppWidget, and system `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share receiver.
+- **Remaining Android vs iOS UI gaps**: Secondary standalone `MomentsRetention*` / `MomentsMediaViews` / `PrivateConversation*` files removed in `f46f011b` remain replaced by the slimmer `MomentsScreen` and `PrivateChatScreen` (`PrivateMessageCodec` matches iOS JSON escaping), and Mini Games / Skyline / built-in demos remain iOS-only.
+
+### Baseline hardware instrumentation evidence (2026-12-19)
+
+Before Batches 1–6 were added, `assembleDebug` and `assembleDebugAndroidTest`
+succeeded and every suite then in `androidTest` (33 suites, 348 tests) passed on
+Samsung RFCW70RX3VA (the table below is preserved as that baseline snapshot; it
+does not yet cover the newer Batch 1–6 features or live-account online flows):
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |

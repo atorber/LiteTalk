@@ -455,25 +455,28 @@ internal fun MiniProgramHostScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
 
-    var session by remember(params) { mutableStateOf<MiniProgramLaunchedSession?>(null) }
-    var launchStage by remember(params) { mutableStateOf("正在准备小程序运行环境…") }
-    var launchProgress by remember(params) { mutableFloatStateOf(0.15f) }
-    var errorMessage by remember(params) { mutableStateOf<String?>(null) }
-    var relaunchNonce by remember(params) { mutableStateOf(0) }
+    var launchStack by remember(params) { mutableStateOf(listOf(params)) }
+    val currentParams = launchStack.last()
+
+    var session by remember(currentParams) { mutableStateOf<MiniProgramLaunchedSession?>(null) }
+    var launchStage by remember(currentParams) { mutableStateOf("正在准备小程序运行环境…") }
+    var launchProgress by remember(currentParams) { mutableFloatStateOf(0.15f) }
+    var errorMessage by remember(currentParams) { mutableStateOf<String?>(null) }
+    var relaunchNonce by remember(currentParams) { mutableStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var dynamicTitle by remember(params) { mutableStateOf<String?>(null) }
-    var pageStack by remember(params) { mutableStateOf<List<String>>(emptyList()) }
-    var toastText by remember(params) { mutableStateOf<String?>(null) }
+    var dynamicTitle by remember(currentParams) { mutableStateOf<String?>(null) }
+    var pageStack by remember(currentParams) { mutableStateOf<List<String>>(emptyList()) }
+    var toastText by remember(currentParams) { mutableStateOf<String?>(null) }
 
     val cacheDir = remember(context) { MiniProgramRuntime.cacheDirPath(context) }
-    val mpStoragePrefs = remember(context, params.appId) {
+    val mpStoragePrefs = remember(context, currentParams.appId) {
         context.applicationContext.getSharedPreferences(
-            "mp_storage_${params.appId.ifBlank { params.username ?: "default" }.hashCode()}",
+            "mp_storage_${currentParams.appId.ifBlank { currentParams.username ?: "default" }.hashCode()}",
             Context.MODE_PRIVATE,
         )
     }
 
-    LaunchedEffect(params, relaunchNonce) {
+    LaunchedEffect(currentParams, relaunchNonce) {
         session = null
         errorMessage = null
         launchStage = "正在获取小程序包与运行配置…"
@@ -503,7 +506,7 @@ internal fun MiniProgramHostScreen(
             forwardedCall(
                 JSONObject().apply {
                     put("action", "miniprogram_launch")
-                    put("launch", params.toLaunchJson(accountUsername, accountDisplayName))
+                    put("launch", currentParams.toLaunchJson(accountUsername, accountDisplayName))
                     put("cache_dir", cacheDir)
                     put("launch_id", launchId)
                 },
@@ -520,7 +523,7 @@ internal fun MiniProgramHostScreen(
             return@LaunchedEffect
         }
 
-        val launched = MiniProgramRuntime.parseLaunchedSession(reply, params.title ?: params.appId)
+        val launched = MiniProgramRuntime.parseLaunchedSession(reply, currentParams.title ?: currentParams.appId)
         if (launched == null) {
             errorMessage = "未返回有效的小程序会话信息"
             return@LaunchedEffect
@@ -528,7 +531,7 @@ internal fun MiniProgramHostScreen(
         launchProgress = 1f
         session = launched
         dynamicTitle = launched.title
-        pageStack = listOf(params.pagePath?.takeIf { it.isNotBlank() } ?: launched.entryPath)
+        pageStack = listOf(currentParams.pagePath?.takeIf { it.isNotBlank() } ?: launched.entryPath)
     }
 
     LaunchedEffect(toastText) {
@@ -545,6 +548,26 @@ internal fun MiniProgramHostScreen(
         }
     }
 
+    fun handleBackPress() {
+        val wv = webViewRef
+        if (pageStack.size > 1) {
+            val popped = pageStack.dropLast(1)
+            pageStack = popped
+            val target = popped.last()
+            val quoted = JSONObject.quote(target)
+            wv?.evaluateJavascript("window.__xmOnRouteChange && window.__xmOnRouteChange($quoted, ${popped.size});", null)
+            if (wv != null && wv.canGoBack()) wv.goBack()
+        } else if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else if (launchStack.size > 1) {
+            launchStack = launchStack.dropLast(1)
+        } else {
+            onClose()
+        }
+    }
+
+    androidx.activity.compose.BackHandler(onBack = ::handleBackPress)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -552,26 +575,13 @@ internal fun MiniProgramHostScreen(
             .statusBarsPadding(),
     ) {
         PyInlineTopBar(
-            title = dynamicTitle ?: session?.title ?: params.title ?: params.appId,
+            title = dynamicTitle ?: session?.title ?: currentParams.title ?: currentParams.appId,
             subtitle = session?.let {
                 val depthInfo = if (pageStack.size > 1) " · 第${pageStack.size}页" else ""
-                "v${it.version} · ${it.appId}$depthInfo"
+                val childInfo = if (launchStack.size > 1) " · 子小程序(${launchStack.size})" else ""
+                "v${it.version} · ${it.appId}$depthInfo$childInfo"
             },
-            onBack = {
-                val wv = webViewRef
-                if (pageStack.size > 1) {
-                    val popped = pageStack.dropLast(1)
-                    pageStack = popped
-                    val target = popped.last()
-                    val quoted = JSONObject.quote(target)
-                    wv?.evaluateJavascript("window.__xmOnRouteChange && window.__xmOnRouteChange($quoted, ${popped.size});", null)
-                    if (wv != null && wv.canGoBack()) wv.goBack()
-                } else if (wv != null && wv.canGoBack()) {
-                    wv.goBack()
-                } else {
-                    onClose()
-                }
-            },
+            onBack = ::handleBackPress,
             actions = {
                 Row(
                     modifier = Modifier
@@ -619,13 +629,13 @@ internal fun MiniProgramHostScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         PyPrimaryButton(text = "重试", onClick = { relaunchNonce++ })
-                        val webFallback = params.webUrl
+                        val webFallback = currentParams.webUrl
                         if (!webFallback.isNullOrBlank() && onOpenFallbackWebUrl != null) {
                             PySecondaryButton(
                                 text = "网页版打开",
                                 onClick = {
                                     onClose()
-                                    onOpenFallbackWebUrl(webFallback, params.title ?: params.appId)
+                                    onOpenFallbackWebUrl(webFallback, currentParams.title ?: currentParams.appId)
                                 },
                             )
                         }
@@ -643,7 +653,7 @@ internal fun MiniProgramHostScreen(
                     CircularProgressIndicator(color = colors.accent)
                     Spacer(modifier = Modifier.height(18.dp))
                     Text(
-                        text = params.title ?: params.appId,
+                        text = currentParams.title ?: currentParams.appId,
                         style = type.headline,
                         color = colors.primaryText,
                     )
@@ -808,6 +818,85 @@ internal fun MiniProgramHostScreen(
                                                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                                 val text = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
                                                 JSONObject().put("data", text).put("errMsg", "getClipboardData:ok")
+                                            }
+                                            "navigateToMiniProgram", "openEmbeddedMiniProgram" -> {
+                                                val targetAppId = parsedParams.optString("appId").trim()
+                                                val targetUser = parsedParams.optString("userName")
+                                                    .ifBlank { parsedParams.optString("username") }
+                                                    .trim()
+                                                if (targetAppId.isEmpty() && targetUser.isEmpty()) {
+                                                    JSONObject().put("errMsg", "$method:fail invalid appId")
+                                                } else if (launchStack.size >= 5) {
+                                                    JSONObject().put("errMsg", "$method:fail max stack depth")
+                                                } else {
+                                                    val parentAppId = currentParams.appId.ifBlank { activeSession.appId }
+                                                    val targetPath = parsedParams.optString("path").takeIf { it.isNotBlank() }
+                                                    val extraJson = parsedParams.optJSONObject("extraData")?.toString()
+                                                    post {
+                                                        launchStack = launchStack + MiniProgramLaunchParams(
+                                                            appId = targetAppId,
+                                                            username = targetUser.ifBlank { null },
+                                                            pagePath = targetPath,
+                                                            scene = 1037,
+                                                            referrerAppId = parentAppId,
+                                                            referrerExtraData = extraJson,
+                                                        )
+                                                    }
+                                                    JSONObject().put("errMsg", "$method:ok")
+                                                }
+                                            }
+                                            "navigateBackMiniProgram" -> {
+                                                if (launchStack.size > 1) {
+                                                    post { launchStack = launchStack.dropLast(1) }
+                                                    JSONObject().put("errMsg", "navigateBackMiniProgram:ok")
+                                                } else {
+                                                    JSONObject().put("errMsg", "navigateBackMiniProgram:fail not navigated from another MiniProgram")
+                                                }
+                                            }
+                                            "openBusinessView" -> {
+                                                val businessType = parsedParams.optString("businessType").trim()
+                                                if (businessType.isEmpty()) {
+                                                    JSONObject().put("errMsg", "openBusinessView:fail invalid businessType")
+                                                } else if (MiniProgramRuntime.shouldFallbackOpenBusinessViewToNativePhone(businessType)) {
+                                                    JSONObject(MiniProgramRuntime.OPEN_BUSINESS_VIEW_NATIVE_PHONE_FALLBACK_JSON)
+                                                } else {
+                                                    val bridgeReply = runCatching {
+                                                        forwardedCall(
+                                                            JSONObject().apply {
+                                                                put("action", "miniprogram_bridge")
+                                                                put("session_id", activeSession.sessionId)
+                                                                put("method", "openBusinessView")
+                                                                put("params", parsedParams)
+                                                            },
+                                                        )
+                                                    }.getOrElse { failure ->
+                                                        JSONObject().put("error", failure.message ?: "bridge_error")
+                                                    }
+                                                    val obj = bridgeReply.optJSONObject("result") ?: bridgeReply
+                                                    val targetAppId = obj.optString("appId").trim()
+                                                    val errCode = if (obj.has("errCode")) obj.optInt("errCode", 0) else 0
+                                                    if (errCode == 0 && targetAppId.isNotEmpty() && launchStack.size < 5) {
+                                                        var path = obj.optString("pathAndQuery")
+                                                            .ifBlank { obj.optString("path") }
+                                                            .takeIf { it.isNotBlank() }
+                                                        val qs = parsedParams.optString("queryString").trim()
+                                                        if (path != null && !path.contains("?") && qs.isNotEmpty()) {
+                                                            path = "$path?$qs"
+                                                        }
+                                                        val parentAppId = currentParams.appId.ifBlank { activeSession.appId }
+                                                        val extraJson = parsedParams.optJSONObject("extraData")?.toString()
+                                                        post {
+                                                            launchStack = launchStack + MiniProgramLaunchParams(
+                                                                appId = targetAppId,
+                                                                pagePath = path,
+                                                                scene = 1037,
+                                                                referrerAppId = parentAppId,
+                                                                referrerExtraData = extraJson,
+                                                            )
+                                                        }
+                                                    }
+                                                    bridgeReply
+                                                }
                                             }
                                             else -> null
                                         }

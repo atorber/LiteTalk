@@ -69,6 +69,9 @@ internal object ChatRequests {
                 if (!quote.outgoing) {
                     quote.groupSender?.takeIf { it.isNotBlank() }?.let { json.put("group_sender", it) }
                 }
+                quote.partialText?.takeIf { it.isNotEmpty() && it != quote.body && quote.body.contains(it) }?.let {
+                    json.put("partial_text", it)
+                }
             }
     }
 

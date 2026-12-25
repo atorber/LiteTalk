@@ -214,6 +214,7 @@ internal fun SelectionBottomBar(
     onForward: () -> Unit,
     onFavorite: () -> Unit,
     onCopy: () -> Unit,
+    onSaveLocal: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = PyTheme.colors
@@ -247,6 +248,15 @@ internal fun SelectionBottomBar(
             onClick = onCopy,
             modifier = Modifier.weight(1f),
         )
+        if (onSaveLocal != null) {
+            SelectionBarAction(
+                text = "存本机",
+                icon = PyIcons.note,
+                enabled = true,
+                onClick = onSaveLocal,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -328,7 +338,11 @@ internal fun PendingQuoteBar(
             Box(Modifier.width(2.dp).height(28.dp).background(colors.accent.copy(alpha = 0.6f)))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "回复 ${target.senderLabel(threadTitle)}",
+                    text = if (target.partialText != null) {
+                        "回复 ${target.senderLabel(threadTitle)}（部分文字）"
+                    } else {
+                        "回复 ${target.senderLabel(threadTitle)}"
+                    },
                     style = PyTheme.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
                     color = colors.secondaryText,
                     maxLines = 1,

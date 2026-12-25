@@ -32,6 +32,8 @@ internal class CallVideoEngine(
     private val running = AtomicBoolean(false)
     private val cameraEnabled = AtomicBoolean(false)
     private val frontCamera = AtomicBoolean(true)
+    /** 1v1 直连通话走 720p@24fps 高清上行；群会议保持 480p@15fps（对齐 iOS `hdDirect`）。 */
+    private val hdDirect = AtomicBoolean(true)
 
     @Volatile private var port: CallNative.VideoPort? = null
     @Volatile private var remoteSurface: Surface? = null
@@ -47,9 +49,10 @@ internal class CallVideoEngine(
     private var encoderDrainThread: Thread? = null
     private val encoderLock = Any()
 
-    fun start(videoPort: CallNative.VideoPort, enableCamera: Boolean) {
+    fun start(videoPort: CallNative.VideoPort, enableCamera: Boolean, hd: Boolean = true) {
         if (!running.compareAndSet(false, true)) return
         port = videoPort
+        hdDirect.set(hd)
         cameraEnabled.set(enableCamera)
         videoPort.setWatching(true)
         videoPort.requestKeyframe()
@@ -234,20 +237,17 @@ internal class CallVideoEngine(
             val handler = Handler(thread.looper)
             cameraHandler = handler
 
-            val codec = runCatching {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 480, 640).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, 700_000)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 20)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                }
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                }
-            }.getOrNull()
+            val codec = if (hdDirect.get()) {
+                runCatching {
+                    createAvcEncoder(width = 720, height = 1280, bitRate = 1_100_000, fps = 24)
+                }.getOrNull() ?: runCatching {
+                    createAvcEncoder(width = 480, height = 640, bitRate = 450_000, fps = 15)
+                }.getOrNull()
+            } else {
+                runCatching {
+                    createAvcEncoder(width = 480, height = 640, bitRate = 450_000, fps = 15)
+                }.getOrNull()
+            }
 
             if (codec == null) {
                 stopCameraPipeline()
@@ -298,6 +298,21 @@ internal class CallVideoEngine(
             } catch (_: Throwable) {
                 stopCameraPipeline()
             }
+        }
+    }
+
+    private fun createAvcEncoder(width: Int, height: Int, bitRate: Int, fps: Int): MediaCodec {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+        return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
     }
 
