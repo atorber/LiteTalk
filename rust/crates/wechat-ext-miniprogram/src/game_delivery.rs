@@ -308,12 +308,19 @@ pub(super) async fn download(
         request_source_scene: Some(scene),
         ..Default::default()
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build();
+    static PLUGIN_CDN_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client: Option<&'static reqwest::Client> = if let Some(existing) = PLUGIN_CDN_CLIENT.get() {
+        Some(existing)
+    } else {
+        reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(12))
+            .build()
+            .ok()
+            .map(|built| PLUGIN_CDN_CLIENT.get_or_init(|| built))
+    };
     if let Ok(items) = timeout_at(
         deadline,
         rpc_batch_get_download_urls_with_profile(rpc, &specs, profile),
@@ -323,7 +330,7 @@ pub(super) async fn download(
         match items {
             Ok(items) => {
                 transfer(&jobs, &items, deadline, pkg, cache, status, |url| {
-                    let local = client.as_ref().ok().cloned();
+                    let local = client.cloned();
                     async move { body(local.ok_or("transport")?, url).await }
                 })
                 .await;
@@ -340,7 +347,7 @@ pub(super) async fn download(
 
     // Fallback to CGI 1139 (GetWxaCdnDownloadUrl) for pinned plugins that were
     // not resolved by the batch endpoint.
-    let Some(client) = client.ok() else {
+    let Some(client) = client.cloned() else {
         return;
     };
     for (dep, pin) in &jobs {

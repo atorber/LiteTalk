@@ -447,6 +447,24 @@ fn widget_type(widget: &serde_json::Value) -> Option<u32> {
     values.all(|v| uint32(v) == Some(kind)).then_some(kind)
 }
 
+fn parse_page_widget_plugins(v: &serde_json::Value) -> Vec<WxaPluginInfo> {
+    let mut out = Vec::new();
+    let Some(widgets) = widget_list(v) else {
+        return out;
+    };
+    for widget in widgets {
+        if widget_type(widget) == Some(22) {
+            continue;
+        }
+        for pl in parse_plugin_rows(widget, PluginRows::Page) {
+            if !out.iter().any(|existing: &WxaPluginInfo| existing.provider == pl.provider) {
+                out.push(pl);
+            }
+        }
+    }
+    out
+}
+
 fn game_widget_plugins(v: &serde_json::Value) -> Vec<WxaPluginInfo> {
     let records: Vec<_> = widget_list(v)
         .into_iter()
@@ -494,6 +512,43 @@ enum PluginRows {
     GameWidget,
 }
 
+fn parse_client_js_ext_plugins(v: &serde_json::Value) -> Vec<WxaPluginInfo> {
+    let Some(raw) = v
+        .get("client_js_ext_info")
+        .or_else(|| v.get("clientJsExtInfo"))
+        .or_else(|| v.get("ClientJsExtInfo"))
+    else {
+        return Vec::new();
+    };
+    let owned;
+    let ext_val = if let Some(s) = raw.as_str() {
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) else {
+            return Vec::new();
+        };
+        owned = parsed;
+        &owned
+    } else {
+        raw
+    };
+    parse_plugin_rows(ext_val, PluginRows::Page)
+}
+
+fn merge_plugin_info(list: &mut Vec<WxaPluginInfo>, incoming: WxaPluginInfo) {
+    if let Some(existing) = list.iter_mut().find(|p| p.provider == incoming.provider) {
+        if existing.inner_version == 0 && incoming.inner_version > 0 {
+            existing.inner_version = incoming.inner_version;
+        }
+        if existing.md5.is_empty() && !incoming.md5.is_empty() {
+            existing.md5 = incoming.md5;
+        }
+        if existing.prefix_path.is_empty() && !incoming.prefix_path.is_empty() {
+            existing.prefix_path = incoming.prefix_path;
+        }
+    } else {
+        list.push(incoming);
+    }
+}
+
 fn parse_plugin_rows(val: &serde_json::Value, kind: PluginRows) -> Vec<WxaPluginInfo> {
     let game = !matches!(kind, PluginRows::Page);
     let widget = matches!(kind, PluginRows::GameWidget);
@@ -514,9 +569,12 @@ fn parse_plugin_rows(val: &serde_json::Value, kind: PluginRows) -> Vec<WxaPlugin
     } else {
         &[
             "separated_plugin_list",
+            "separatedPluginList",
             "SeparatedPluginList",
             "plugin_info_list",
             "PluginInfoList",
+            "call_plugin_info",
+            "callPluginInfo",
         ]
     };
     for &key in fields {
@@ -533,16 +591,10 @@ fn parse_plugin_rows(val: &serde_json::Value, kind: PluginRows) -> Vec<WxaPlugin
                 .get("provider")
                 .or_else(|| item.get("Provider"))
                 .or_else(|| item.get("plugin_id"))
-                .or_else(|| {
-                    if game {
-                        item.get("pluginId")
-                            .or_else(|| item.get("appid"))
-                            .or_else(|| item.get("appId"))
-                            .or_else(|| item.get("app_id"))
-                    } else {
-                        None
-                    }
-                })
+                .or_else(|| item.get("pluginId"))
+                .or_else(|| item.get("appid"))
+                .or_else(|| item.get("appId"))
+                .or_else(|| item.get("app_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .trim()
@@ -710,6 +762,24 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                 }
                 meta.widgets = parse_widgets(&json);
                 meta.plugins = parse_plugin_rows(&json, PluginRows::Page);
+                let is_mini_game = meta.app_service_type == Some(4);
+                let root_widget_plugins = if is_mini_game {
+                    Vec::new()
+                } else {
+                    parse_page_widget_plugins(&json)
+                };
+                if !root_widget_plugins.is_empty() {
+                    meta.has_separated_plugins = true;
+                    for pl in root_widget_plugins {
+                        merge_plugin_info(&mut meta.plugins, pl);
+                    }
+                }
+                if !is_mini_game {
+                    for pl in parse_client_js_ext_plugins(&json) {
+                        meta.has_separated_plugins = true;
+                        merge_plugin_info(&mut meta.plugins, pl);
+                    }
+                }
                 meta.game_plugin_grants = Some(parse_plugin_rows(&json, PluginRows::Game));
                 let list = json
                     .get("module_list")
@@ -737,12 +807,18 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        let mod_widget_plugins = if is_mini_game {
+                            Vec::new()
+                        } else {
+                            parse_page_widget_plugins(item)
+                        };
                         let has_separated_plugins = item
                             .get("separated_plugin_list")
                             .or_else(|| item.get("separatedPluginList"))
                             .or_else(|| item.get("SeparatedPluginList"))
                             .and_then(|v| v.as_array())
-                            .is_some_and(|a| !a.is_empty());
+                            .is_some_and(|a| !a.is_empty())
+                            || !mod_widget_plugins.is_empty();
                         let independent = item
                             .get("Independent")
                             .or_else(|| item.get("independent"))
@@ -757,10 +833,16 @@ pub(crate) fn apply_attr_kv(meta: &mut MiniProgramMetadata, key: &str, value: &s
                                 grants.extend(game_widget_plugins(item));
                             }
                         }
-                        for pl in parse_plugin_rows(item, PluginRows::Page) {
-                            if !meta.plugins.iter().any(|p| p.provider == pl.provider) {
-                                meta.plugins.push(pl);
-                            }
+                        for pl in parse_plugin_rows(item, PluginRows::Page)
+                            .into_iter()
+                            .chain(mod_widget_plugins)
+                            .chain(if is_mini_game {
+                                Vec::new()
+                            } else {
+                                parse_client_js_ext_plugins(item)
+                            })
+                        {
+                            merge_plugin_info(&mut meta.plugins, pl);
                         }
                         if !md5.is_empty() || !without_lib_md5.is_empty() || !widgets.is_empty() {
                             meta.modules.push(WxaModuleInfo {
@@ -2109,12 +2191,18 @@ pub async fn download_wxapkg_from_cdn_with_progress(
         parsed.scheme() == "https" || parsed.scheme() == "http",
         "Unsupported CDN scheme"
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(20))
-        .build()
-        .context("[cdn_download] client init")?;
+    static CDN_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = if let Some(existing) = CDN_CLIENT.get() {
+        existing
+    } else {
+        let built = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .build()
+            .context("[cdn_download] client init")?;
+        CDN_CLIENT.get_or_init(|| built)
+    };
     let host = parsed.host_str().unwrap_or("?").to_string();
     let mut resp = client
         .get(parsed)

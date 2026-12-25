@@ -2183,6 +2183,14 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
     var onExternalURL: ((URL) -> Void)? = nil
     @Binding var webViewRef: WKWebView?
 
+    private final class WeakScriptBridgeProxy: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(target: WKScriptMessageHandler) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var schemeHandler: MiniProgramURLSchemeHandler?
         var scriptBridge: MiniProgramScriptBridge?
@@ -2192,10 +2200,27 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
         weak var edgePanGesture: UIScreenEdgePanGestureRecognizer?
         #endif
 
+        @MainActor
+        func teardown(_ webView: WKWebView) {
+            webView.stopLoading()
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "wxMiniProgram")
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            #if canImport(UIKit)
+            webView.scrollView.refreshControl = nil
+            #endif
+            scriptBridge?.cleanup()
+            scriptBridge = nil
+            schemeHandler = nil
+            onExternalURL = nil
+        }
+
         deinit {
             let sb = scriptBridge
-            Task { @MainActor in
-                sb?.cleanup()
+            if sb != nil {
+                Task { @MainActor in
+                    sb?.cleanup()
+                }
             }
         }
 
@@ -2314,7 +2339,7 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
             onApplyUpdate: onApplyUpdate,
             onExternalURL: onExternalURL
         )
-        config.userContentController.add(bridge, name: "wxMiniProgram")
+        config.userContentController.add(WeakScriptBridgeProxy(target: bridge), name: "wxMiniProgram")
 
         #if canImport(UIKit)
         let windowInsets: UIEdgeInsets = {
@@ -2381,9 +2406,15 @@ private struct MiniProgramWebViewHost: PlatformViewRepresentable {
             state.refreshControl = nil
         }
     }
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(uiView)
+    }
     #elseif canImport(AppKit)
     func makeNSView(context: Context) -> WKWebView { buildWebView(context: context) }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(nsView)
+    }
     #endif
 }
 
@@ -5131,9 +5162,10 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
 
     private let manager = CLLocationManager()
     var reducedAccuracy: Bool { manager.accuracyAuthorization == .reducedAccuracy }
-    private var authContinuations: [CheckedContinuation<Bool, Never>] = []
-    private var locContinuations: [(type: String, fuzzy: Bool, cont: CheckedContinuation<LocationResult, Never>)] = []
+    private var authContinuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var locContinuations: [UUID: (type: String, fuzzy: Bool, cont: CheckedContinuation<LocationResult, Never>)] = [:]
     private var lastLocation: CLLocation?
+    private var authTimeoutTask: Task<Void, Never>?
     private var requestTimeoutTask: Task<Void, Never>?
     private var updateType: String = "gcj02"
     private var onContinuousChange: ((LocationPayload) -> Void)?
@@ -5173,13 +5205,41 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
         if let determined = authorizationBool() {
             return determined
         }
-        return await withCheckedContinuation { cont in
-            authContinuations.append(cont)
-            #if os(iOS)
-            manager.requestWhenInUseAuthorization()
-            #else
-            manager.requestWhenInUseAuthorization()
-            #endif
+        guard !Task.isCancelled else { return false }
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: false)
+                    return
+                }
+                let shouldPrompt = authContinuations.isEmpty
+                authContinuations[waiterId] = cont
+                if shouldPrompt {
+                    manager.requestWhenInUseAuthorization()
+                    authTimeoutTask?.cancel()
+                    authTimeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(15))
+                        guard let self, !Task.isCancelled, !self.authContinuations.isEmpty else { return }
+                        let resolved = self.authorizationBool() ?? false
+                        let pending = Array(self.authContinuations.values)
+                        self.authContinuations.removeAll()
+                        self.authTimeoutTask = nil
+                        for waiter in pending {
+                            waiter.resume(returning: resolved)
+                        }
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let waiter = self.authContinuations.removeValue(forKey: waiterId) else { return }
+                if self.authContinuations.isEmpty {
+                    self.authTimeoutTask?.cancel()
+                    self.authTimeoutTask = nil
+                }
+                waiter.resume(returning: false)
+            }
         }
     }
 
@@ -5188,36 +5248,55 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
         guard authorized else {
             return .failure("auth deny")
         }
+        guard !Task.isCancelled else {
+            return .failure("cancelled")
+        }
         if let cached = lastLocation ?? manager.location,
            cached.horizontalAccuracy >= 0,
            abs(cached.timestamp.timeIntervalSinceNow) < 60 {
             return .success(formatPayload(raw: Self.rawTuple(from: cached), type: type, fuzzy: fuzzy))
         }
         manager.desiredAccuracy = fuzzy ? kCLLocationAccuracyHundredMeters : kCLLocationAccuracyNearestTenMeters
-        return await withCheckedContinuation { cont in
-            let shouldTrigger = locContinuations.isEmpty
-            locContinuations.append((type: type, fuzzy: fuzzy, cont: cont))
-            if shouldTrigger {
-                manager.requestLocation()
-                requestTimeoutTask?.cancel()
-                requestTimeoutTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(8))
-                    guard let self, !Task.isCancelled, !self.locContinuations.isEmpty else { return }
-                    let pending = self.locContinuations
-                    self.locContinuations.removeAll()
-                    self.requestTimeoutTask = nil
-                    if let fallback = self.lastLocation ?? self.manager.location,
-                       fallback.horizontalAccuracy >= 0 {
-                        let raw = Self.rawTuple(from: fallback)
-                        for req in pending {
-                            req.cont.resume(returning: .success(self.formatPayload(raw: raw, type: req.type, fuzzy: req.fuzzy)))
-                        }
-                    } else {
-                        for req in pending {
-                            req.cont.resume(returning: .failure("timeout"))
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: .failure("cancelled"))
+                    return
+                }
+                let shouldTrigger = locContinuations.isEmpty
+                locContinuations[waiterId] = (type: type, fuzzy: fuzzy, cont: cont)
+                if shouldTrigger {
+                    manager.requestLocation()
+                    requestTimeoutTask?.cancel()
+                    requestTimeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(8))
+                        guard let self, !Task.isCancelled, !self.locContinuations.isEmpty else { return }
+                        let pending = Array(self.locContinuations.values)
+                        self.locContinuations.removeAll()
+                        self.requestTimeoutTask = nil
+                        if let fallback = self.lastLocation ?? self.manager.location,
+                           fallback.horizontalAccuracy >= 0 {
+                            let raw = Self.rawTuple(from: fallback)
+                            for req in pending {
+                                req.cont.resume(returning: .success(self.formatPayload(raw: raw, type: req.type, fuzzy: req.fuzzy)))
+                            }
+                        } else {
+                            for req in pending {
+                                req.cont.resume(returning: .failure("timeout"))
+                            }
                         }
                     }
                 }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let req = self.locContinuations.removeValue(forKey: waiterId) else { return }
+                if self.locContinuations.isEmpty {
+                    self.requestTimeoutTask?.cancel()
+                    self.requestTimeoutTask = nil
+                }
+                req.cont.resume(returning: .failure("cancelled"))
             }
         }
     }
@@ -5246,6 +5325,28 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
         if MiniProgramDeviceAccess.locationDeclared { manager.allowsBackgroundLocationUpdates = false }
         manager.showsBackgroundLocationIndicator = false
         #endif
+    }
+
+    func cancelAll() {
+        stopUpdating()
+        authTimeoutTask?.cancel()
+        authTimeoutTask = nil
+        requestTimeoutTask?.cancel()
+        requestTimeoutTask = nil
+        if !authContinuations.isEmpty {
+            let pendingAuth = Array(authContinuations.values)
+            authContinuations.removeAll()
+            for waiter in pendingAuth {
+                waiter.resume(returning: false)
+            }
+        }
+        if !locContinuations.isEmpty {
+            let pendingLoc = Array(locContinuations.values)
+            locContinuations.removeAll()
+            for req in pendingLoc {
+                req.cont.resume(returning: .failure("cancelled"))
+            }
+        }
     }
 
     private func formatPayload(
@@ -5284,7 +5385,9 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
                 self.stopUpdating()
                 report("location authorization revoked")
             }
-            let pending = authContinuations
+            self.authTimeoutTask?.cancel()
+            self.authTimeoutTask = nil
+            let pending = Array(authContinuations.values)
             authContinuations.removeAll()
             for cont in pending { cont.resume(returning: granted) }
         }
@@ -5298,7 +5401,7 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
             self.lastLocation = last
             self.requestTimeoutTask?.cancel()
             self.requestTimeoutTask = nil
-            let pending = locContinuations
+            let pending = Array(locContinuations.values)
             locContinuations.removeAll()
             for req in pending {
                 req.cont.resume(returning: .success(formatPayload(raw: raw, type: req.type, fuzzy: req.fuzzy)))
@@ -5315,7 +5418,7 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
             guard let self else { return }
             self.requestTimeoutTask?.cancel()
             self.requestTimeoutTask = nil
-            let pending = locContinuations
+            let pending = Array(locContinuations.values)
             locContinuations.removeAll()
             if let fallback = self.lastLocation ?? self.manager.location,
                fallback.horizontalAccuracy >= 0 {
@@ -5390,6 +5493,59 @@ final class MiniProgramLocationBridge: NSObject, CLLocationManagerDelegate {
 }
 #endif
 
+private final class SocketSessionTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: [String: (task: URLSessionWebSocketTask, session: URLSession)] = [:]
+
+    func store(socketId: String, task: URLSessionWebSocketTask, session: URLSession) {
+        lock.lock()
+        active[socketId] = (task, session)
+        lock.unlock()
+    }
+
+    func remove(socketId: String) {
+        lock.lock()
+        active.removeValue(forKey: socketId)
+        lock.unlock()
+    }
+
+    func invalidateAll() {
+        lock.lock()
+        let items = Array(active.values)
+        active.removeAll()
+        lock.unlock()
+        for item in items {
+            item.task.cancel(with: .goingAway, reason: nil)
+            item.session.invalidateAndCancel()
+        }
+    }
+}
+
+private final class SocketSessionDelegateProxy: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private weak var owner: MiniProgramSocketManager?
+
+    init(owner: MiniProgramSocketManager) {
+        self.owner = owner
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didOpenWithProtocol: `protocol`)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didCloseWith: closeCode, reason: reason)
+    }
+}
+
 @MainActor
 private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDelegate {
     private struct SocketEntry {
@@ -5399,6 +5555,11 @@ private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDeleg
     }
 
     private var sockets: [String: SocketEntry] = [:]
+    private let sessionTracker = SocketSessionTracker()
+
+    deinit {
+        sessionTracker.invalidateAll()
+    }
 
     func connect(
         socketId: String,
@@ -5428,10 +5589,16 @@ private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDeleg
         if !protocols.isEmpty {
             req.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
         }
-        let cfg = URLSessionConfiguration.default
-        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        cfg.urlCredentialStorage = nil
+        let proxy = SocketSessionDelegateProxy(owner: self)
+        let session = URLSession(configuration: cfg, delegate: proxy, delegateQueue: nil)
         let task = session.webSocketTask(with: req)
         sockets[socketId] = SocketEntry(task: task, session: session, onEvent: onEvent)
+        sessionTracker.store(socketId: socketId, task: task, session: session)
         task.resume()
         receiveLoop(socketId: socketId, task: task)
     }
@@ -5453,6 +5620,7 @@ private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDeleg
                     self.receiveLoop(socketId: socketId, task: task)
                 case .failure(let err):
                     self.sockets.removeValue(forKey: socketId)
+                    self.sessionTracker.remove(socketId: socketId)
                     entry.session.invalidateAndCancel()
                     entry.onEvent(socketId, "error", ["errMsg": err.localizedDescription])
                     entry.onEvent(socketId, "close", ["code": 1006, "reason": err.localizedDescription])
@@ -5485,6 +5653,7 @@ private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDeleg
 
     func close(socketId: String, code: Int, reason: String) {
         guard let entry = sockets.removeValue(forKey: socketId) else { return }
+        sessionTracker.remove(socketId: socketId)
         let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
         entry.task.cancel(with: closeCode, reason: reason.data(using: .utf8))
         entry.session.finishTasksAndInvalidate()
@@ -5527,6 +5696,7 @@ private final class MiniProgramSocketManager: NSObject, URLSessionWebSocketDeleg
             guard let self else { return }
             guard let (sid, entry) = self.sockets.first(where: { $0.value.task === webSocketTask }) else { return }
             self.sockets.removeValue(forKey: sid)
+            self.sessionTracker.remove(socketId: sid)
             entry.session.invalidateAndCancel()
             entry.onEvent(sid, "close", ["code": closeCode.rawValue, "reason": reasonStr])
         }

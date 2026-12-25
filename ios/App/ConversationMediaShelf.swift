@@ -690,15 +690,37 @@ enum WeChatFloatingFileStore {
         FileManager.default.temporaryDirectory.appendingPathComponent("WeChatFloatingFiles", isDirectory: true)
     }
 
+    private static func deterministicSlotName(for sourceURL: URL) -> String {
+        let canonical = sourceURL.standardizedFileURL.resolvingSymlinksInPath().path
+        var h1: UInt64 = 0xcbf2_9ce4_8422_2325
+        var h2: UInt64 = 0x8422_2325_cbf2_9ce4
+        for byte in canonical.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 0x0000_0100_0000_01b3
+            h2 &*= 0x0000_0100_0000_01b3
+            h2 ^= UInt64(byte)
+        }
+        return String(format: "%016llx%016llx", h1, h2)
+    }
+
+    @MainActor
     static func stageCopy(from sourceURL: URL, fileName: String) -> URL? {
         let fm = FileManager.default
+        pruneOrphanedFolders()
         let safeBase = (fileName as NSString).lastPathComponent
         let cleanName = safeBase.isEmpty ? "file" : safeBase
-        let folder = containerDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let slot = deterministicSlotName(for: sourceURL)
+        let folder = containerDir.appendingPathComponent(slot, isDirectory: true)
         let dest = folder.appendingPathComponent(cleanName, isDirectory: false)
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             if fm.fileExists(atPath: dest.path) {
+                let srcSize = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.uint64Value
+                let dstSize = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.uint64Value
+                if let srcSize, srcSize > 0, srcSize == dstSize {
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: folder.path)
+                    return dest
+                }
                 try fm.removeItem(at: dest)
             }
             try fm.copyItem(at: sourceURL, to: dest)
@@ -711,12 +733,42 @@ enum WeChatFloatingFileStore {
 
     static func removeIfManaged(_ path: String?) {
         guard let path, !path.isEmpty else { return }
-        let url = URL(fileURLWithPath: path)
-        let folder = url.deletingLastPathComponent()
-        guard folder.deletingLastPathComponent().standardizedFileURL == containerDir.standardizedFileURL else {
+        let fm = FileManager.default
+        let rootResolved = containerDir.standardizedFileURL.resolvingSymlinksInPath().path
+        let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let folderResolved = folder.standardizedFileURL.resolvingSymlinksInPath().path
+        let parentResolved = folder.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = rootResolved.hasSuffix("/") ? rootResolved : (rootResolved + "/")
+        guard parentResolved == rootResolved, folderResolved.hasPrefix(prefix) else {
             return
         }
-        try? FileManager.default.removeItem(at: folder)
+        try? fm.removeItem(atPath: folderResolved)
+    }
+
+    @MainActor
+    static func pruneOrphanedFolders(maxAge: TimeInterval = 48 * 3600) {
+        let fm = FileManager.default
+        let root = containerDir
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let activeFolders = Set(
+            FloatingTaskHub.shared.tasks
+                .compactMap { $0.kind == .file ? $0.urlString : nil }
+                .map { URL(fileURLWithPath: $0).deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path }
+        )
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for folder in entries {
+            let resolved = folder.standardizedFileURL.resolvingSymlinksInPath().path
+            if activeFolders.contains(resolved) { continue }
+            let vals = try? folder.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let stamp = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+            if stamp < cutoff {
+                try? fm.removeItem(atPath: resolved)
+            }
+        }
     }
 }
 
@@ -1630,8 +1682,9 @@ private struct WeChatAudioFilePreviewView: View {
         timeObserver = avPlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { time in
+        ) { [weak avPlayer] time in
             MainActor.assumeIsolated {
+                guard let avPlayer else { return }
                 if !isDragging {
                     currentTime = max(0, time.seconds)
                 }

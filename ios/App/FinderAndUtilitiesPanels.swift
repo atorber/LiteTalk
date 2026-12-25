@@ -14,22 +14,56 @@ struct FinderStreamError: Error {
     let message: String
 }
 
-final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
+final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private final class SessionDelegateProxy: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        weak var target: FinderVideoStreamLoader?
+
+        init(target: FinderVideoStreamLoader) {
+            self.target = target
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let target else {
+                completionHandler(.cancel)
+                return
+            }
+            target.handleDidReceiveResponse(
+                dataTask: dataTask,
+                response: response,
+                completionHandler: completionHandler
+            )
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard let target else {
+                dataTask.cancel()
+                return
+            }
+            target.handleDidReceiveData(dataTask: dataTask, data: data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            target?.handleDidComplete(task: task, error: error)
+        }
+    }
+
     private struct ActiveRequest {
         let loadingRequest: AVAssetResourceLoadingRequest
-        var offset: Int64
+        let targetOffset: Int64
+        let maxDeliverBytes: Int64?
+        var streamOffset: Int64
+        var deliveredBytes: Int64
     }
 
     let workQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.finder-stream")
-    private lazy var opQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.maxConcurrentOperationCount = 1
-        q.underlyingQueue = workQueue
-        return q
-    }()
-    private lazy var session: URLSession = {
-        URLSession(configuration: .ephemeral, delegate: self, delegateQueue: opQueue)
-    }()
+    private let opQueue: OperationQueue
+    private var _session: URLSession?
+    private weak var boundAsset: AVURLAsset?
 
     private let remoteURL: URL
     private let totalLength: Int64
@@ -52,8 +86,24 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
         self.supportsRanges = supportsRanges
         self.initialChunk = initialChunk
         self.keystream = keystream
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.underlyingQueue = workQueue
+        self.opQueue = q
         super.init()
-        _ = session
+        let proxy = SessionDelegateProxy(target: self)
+        self._session = URLSession(configuration: .ephemeral, delegate: proxy, delegateQueue: q)
+    }
+
+    deinit {
+        boundAsset?.resourceLoader.setDelegate(nil, queue: nil)
+        for task in tasksById.values {
+            task.cancel()
+        }
+        for req in activeRequests.values where !req.loadingRequest.isFinished {
+            req.loadingRequest.finishLoading(with: URLError(.cancelled))
+        }
+        _session?.invalidateAndCancel()
     }
 
     static func prepare(
@@ -61,10 +111,16 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
         mediaUrl: String,
         decodeKey: String
     ) async -> Result<(AVPlayer, FinderVideoStreamLoader), FinderStreamError> {
+        guard !Task.isCancelled else {
+            return .failure(FinderStreamError(message: AppLanguage.text("视频加载已取消")))
+        }
         let keyReply = await workspace.callMobileFeature("finder_prefix_keystream", params: [
             "media_url": mediaUrl,
             "decode_key": decodeKey,
         ])
+        guard !Task.isCancelled else {
+            return .failure(FinderStreamError(message: AppLanguage.text("视频加载已取消")))
+        }
         let remoteURL: URL
         let keystream: Data?
         switch keyReply {
@@ -127,6 +183,9 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
               looksLikePlayableVideoContainer(decryptedProbe) else {
             return .failure(FinderStreamError(message: AppLanguage.text("视频解密校验失败（链接可能已过期）")))
         }
+        guard !Task.isCancelled else {
+            return .failure(FinderStreamError(message: AppLanguage.text("视频加载已取消")))
+        }
 
         let loader = FinderVideoStreamLoader(
             remoteURL: remoteURL,
@@ -138,6 +197,7 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
         let customURL = URL(string: "xm-finder-stream://video/\(UUID().uuidString).mp4")!
         let asset = AVURLAsset(url: customURL)
         asset.resourceLoader.setDelegate(loader, queue: loader.workQueue)
+        loader.boundAsset = asset
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 6
         let player = AVPlayer(playerItem: item)
@@ -147,18 +207,25 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
 
     func invalidate() {
         workQueue.async { [weak self] in
-            guard let self, !self.invalidated else { return }
-            self.invalidated = true
-            for task in self.tasksById.values {
-                task.cancel()
-            }
-            self.tasksById.removeAll()
-            for req in self.activeRequests.values where !req.loadingRequest.isFinished {
-                req.loadingRequest.finishLoading(with: URLError(.cancelled))
-            }
-            self.activeRequests.removeAll()
-            self.session.invalidateAndCancel()
+            self?.performInvalidateOnWorkQueue()
         }
+    }
+
+    private func performInvalidateOnWorkQueue() {
+        guard !invalidated else { return }
+        invalidated = true
+        boundAsset?.resourceLoader.setDelegate(nil, queue: nil)
+        boundAsset = nil
+        for task in tasksById.values {
+            task.cancel()
+        }
+        tasksById.removeAll()
+        for req in activeRequests.values where !req.loadingRequest.isFinished {
+            req.loadingRequest.finishLoading(with: URLError(.cancelled))
+        }
+        activeRequests.removeAll()
+        _session?.invalidateAndCancel()
+        _session = nil
     }
 
     func resourceLoader(
@@ -176,14 +243,28 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
             return true
         }
 
-        let reqOffset = dataRequest.currentOffset
+        let reqOffset = dataRequest.currentOffset >= 0 ? dataRequest.currentOffset : dataRequest.requestedOffset
+        let reqLen = dataRequest.requestedLength
+        guard reqOffset >= 0, reqLen >= 0 else {
+            loadingRequest.finishLoading(with: URLError(.badURL))
+            return true
+        }
+        if !dataRequest.requestsAllDataToEndOfResource && reqLen == 0 {
+            loadingRequest.finishLoading()
+            return true
+        }
+        let (reqEnd, endOverflow) = reqOffset.addingReportingOverflow(Int64(reqLen))
         if !dataRequest.requestsAllDataToEndOfResource,
-           reqOffset >= 0,
-           reqOffset + Int64(dataRequest.requestedLength) <= Int64(initialChunk.count) {
+           !endOverflow,
+           reqEnd <= Int64(initialChunk.count) {
             let start = Int(reqOffset)
-            let end = start + dataRequest.requestedLength
+            let end = Int(reqEnd)
             dataRequest.respond(with: initialChunk.subdata(in: start..<end))
             loadingRequest.finishLoading()
+            return true
+        }
+        guard let session = _session else {
+            loadingRequest.finishLoading(with: URLError(.cancelled))
             return true
         }
 
@@ -195,14 +276,21 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
             if dataRequest.requestsAllDataToEndOfResource {
                 req.setValue("bytes=\(reqOffset)-", forHTTPHeaderField: "Range")
             } else {
-                let endOffset = reqOffset + Int64(dataRequest.requestedLength) - 1
+                let endOffset = endOverflow ? (Int64.max - 1) : (reqEnd - 1)
                 req.setValue("bytes=\(reqOffset)-\(endOffset)", forHTTPHeaderField: "Range")
             }
         }
 
         let task = session.dataTask(with: req)
-        let startOffset = supportsRanges ? reqOffset : 0
-        activeRequests[task.taskIdentifier] = ActiveRequest(loadingRequest: loadingRequest, offset: startOffset)
+        let startOffset: Int64 = supportsRanges ? reqOffset : 0
+        let maxBytes: Int64? = dataRequest.requestsAllDataToEndOfResource ? nil : Int64(reqLen)
+        activeRequests[task.taskIdentifier] = ActiveRequest(
+            loadingRequest: loadingRequest,
+            targetOffset: reqOffset,
+            maxDeliverBytes: maxBytes,
+            streamOffset: startOffset,
+            deliveredBytes: 0
+        )
         tasksById[task.taskIdentifier] = task
         task.resume()
         return true
@@ -219,10 +307,9 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
         }
     }
 
-    func urlSession(
-        _ session: URLSession,
+    fileprivate func handleDidReceiveResponse(
         dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
+        response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard !invalidated, let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -233,29 +320,79 @@ final class FinderVideoStreamLoader: NSObject, AVAssetResourceLoaderDelegate, UR
             completionHandler(.cancel)
             return
         }
+        if http.statusCode == 200, var req = activeRequests[dataTask.taskIdentifier], req.streamOffset != 0 {
+            req.streamOffset = 0
+            activeRequests[dataTask.taskIdentifier] = req
+        }
         completionHandler(.allow)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !invalidated, var req = activeRequests[dataTask.taskIdentifier] else { return }
-        var out = data
-        if let ks = keystream, req.offset < Int64(ks.count) {
-            let count = out.count
-            for i in 0..<count {
-                let globalIdx = req.offset + Int64(i)
-                if globalIdx >= 0 && globalIdx < Int64(ks.count) {
-                    out[i] ^= ks[Int(globalIdx)]
-                } else {
-                    break
+    fileprivate func handleDidReceiveData(dataTask: URLSessionDataTask, data: Data) {
+        guard !invalidated, !data.isEmpty, var req = activeRequests[dataTask.taskIdentifier] else { return }
+        let chunkStart = req.streamOffset
+        let chunkEnd = chunkStart + Int64(data.count)
+
+        var decrypted = data
+        if let ks = keystream, chunkStart < Int64(ks.count) {
+            let ksLen = Int64(ks.count)
+            decrypted.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                ks.withUnsafeBytes { ksRaw in
+                    guard let ksBase = ksRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    let maxXor = Int(min(Int64(rawBuf.count), ksLen - chunkStart))
+                    if maxXor > 0 {
+                        let ksStart = Int(chunkStart)
+                        for i in 0..<maxXor {
+                            base[i] ^= ksBase[ksStart + i]
+                        }
+                    }
                 }
             }
         }
-        req.offset += Int64(out.count)
-        activeRequests[dataTask.taskIdentifier] = req
-        req.loadingRequest.dataRequest?.respond(with: out)
+        req.streamOffset = chunkEnd
+
+        if chunkEnd <= req.targetOffset {
+            activeRequests[dataTask.taskIdentifier] = req
+            return
+        }
+        var payloadSlice: Data
+        if chunkStart < req.targetOffset {
+            let skip = Int(req.targetOffset - chunkStart)
+            payloadSlice = decrypted.subdata(in: skip..<decrypted.count)
+        } else {
+            payloadSlice = decrypted
+        }
+
+        var reachedLimit = false
+        if let maxBytes = req.maxDeliverBytes {
+            let remaining = maxBytes - req.deliveredBytes
+            if remaining <= 0 {
+                payloadSlice = Data()
+                reachedLimit = true
+            } else if Int64(payloadSlice.count) >= remaining {
+                payloadSlice = payloadSlice.prefix(Int(remaining))
+                reachedLimit = true
+            }
+        }
+
+        req.deliveredBytes += Int64(payloadSlice.count)
+        if !payloadSlice.isEmpty {
+            req.loadingRequest.dataRequest?.respond(with: payloadSlice)
+        }
+
+        if reachedLimit {
+            activeRequests.removeValue(forKey: dataTask.taskIdentifier)
+            tasksById.removeValue(forKey: dataTask.taskIdentifier)
+            if !req.loadingRequest.isFinished {
+                req.loadingRequest.finishLoading()
+            }
+            dataTask.cancel()
+        } else {
+            activeRequests[dataTask.taskIdentifier] = req
+        }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    fileprivate func handleDidComplete(task: URLSessionTask, error: Error?) {
         tasksById.removeValue(forKey: task.taskIdentifier)
         guard let req = activeRequests.removeValue(forKey: task.taskIdentifier),
               !req.loadingRequest.isFinished else { return }
@@ -1072,6 +1209,8 @@ struct FinderVideoDetailSheet: View {
     @State private var loading = true
     @State private var player: AVPlayer?
     @State private var streamLoader: FinderVideoStreamLoader?
+    @State private var isSheetActive = false
+    @State private var prepareGeneration = UUID()
     @State private var errorMessage: String?
     @State private var statusMessage: String?
     @State private var showComments = false
@@ -1163,8 +1302,13 @@ struct FinderVideoDetailSheet: View {
                     Button(AppLanguage.text("关闭")) { dismiss() }
                 }
             }
-            .task { await prepare() }
+            .task {
+                isSheetActive = true
+                await prepare()
+            }
             .onDisappear {
+                isSheetActive = false
+                prepareGeneration = UUID()
                 player?.pause()
                 player = nil
                 streamLoader?.invalidate()
@@ -1177,13 +1321,19 @@ struct FinderVideoDetailSheet: View {
     }
 
     private func prepare() async {
+        let generation = UUID()
+        prepareGeneration = generation
         loading = true
         errorMessage = nil
         player?.pause()
         player = nil
         streamLoader?.invalidate()
         streamLoader = nil
-        defer { loading = false }
+        defer {
+            if prepareGeneration == generation {
+                loading = false
+            }
+        }
         guard let workspace, workspace.phase == .connected else {
             errorMessage = AppLanguage.text("连接微信账号后可播放视频号视频。")
             return
@@ -1196,14 +1346,21 @@ struct FinderVideoDetailSheet: View {
                 decodeKey: feed.decodeKey ?? ""
             ) {
             case .success(let (p, loader)):
+                guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else {
+                    p.pause()
+                    loader.invalidate()
+                    return
+                }
                 streamLoader = loader
                 player = p
                 p.play()
                 return
             case .failure(let err):
+                guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else { return }
                 firstErr = err.message
             }
         }
+        guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else { return }
         if let oid = UInt64(feed.objectId), oid != 0 {
             var detailParams: [String: Any] = [
                 "op": "detail",
@@ -1213,7 +1370,9 @@ struct FinderVideoDetailSheet: View {
             if !feed.username.isEmpty {
                 detailParams["username"] = feed.username
             }
-            if case .success(let detailReply) = await workspace.callMobileFeature("finder_action", params: detailParams),
+            let detailOutcome = await workspace.callMobileFeature("finder_action", params: detailParams)
+            guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else { return }
+            if case .success(let detailReply) = detailOutcome,
                let refreshed = detailReply.finder?.feeds.first,
                let freshUrl = refreshed.mediaUrl, !freshUrl.isEmpty {
                 switch await FinderVideoStreamLoader.prepare(
@@ -1222,16 +1381,23 @@ struct FinderVideoDetailSheet: View {
                     decodeKey: refreshed.decodeKey ?? ""
                 ) {
                 case .success(let (p, loader)):
+                    guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else {
+                        p.pause()
+                        loader.invalidate()
+                        return
+                    }
                     streamLoader = loader
                     player = p
                     p.play()
                     return
                 case .failure(let err):
+                    guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else { return }
                     errorMessage = err.message
                     return
                 }
             }
         }
+        guard !Task.isCancelled, isSheetActive, prepareGeneration == generation else { return }
         errorMessage = firstErr ?? (feed.mediaUrl?.isEmpty != false ? AppLanguage.text("该视频暂无可播放地址") : AppLanguage.text("视频准备失败，请重试"))
     }
 
@@ -2141,6 +2307,7 @@ struct ChatMigrationPanel: View {
     @State private var showManualInput = false
     @State private var errorMessage: String?
 
+    @State private var activeStagingDir: URL?
     @State private var exportURL: URL?
     @State private var showImporter = false
     @State private var archiveStatusMessage: String?
@@ -2218,6 +2385,7 @@ struct ChatMigrationPanel: View {
             )
         }
         .task {
+            Self.pruneStaleMigrationTempItems()
             if let workspace, workspace.phase == .connected,
                case .success(let p) = await workspace.pollPhoneMigration(),
                p.active || !(p.messages ?? []).isEmpty || !(p.mediaImports ?? []).isEmpty {
@@ -2243,6 +2411,13 @@ struct ChatMigrationPanel: View {
             pollTask?.cancel()
             pollTask = nil
             UIApplication.shared.isIdleTimerDisabled = false
+            if !isImporting {
+                cleanupActiveStagingDir()
+            }
+            if !showFileExporter {
+                Self.cleanupMigrationTempItem(exportURL)
+                exportURL = nil
+            }
         }
     }
 
@@ -2590,8 +2765,10 @@ struct ChatMigrationPanel: View {
         progress = nil
         totalCommittedMessages = 0
         totalCachedMedia = 0
+        cleanupActiveStagingDir()
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("litetalk-migration-pc-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+        activeStagingDir = stagingDir
         let result = await workspace.acceptMobileMigration(event: event, stagingDir: stagingDir.path)
         resolving = false
         switch result {
@@ -2602,6 +2779,7 @@ struct ChatMigrationPanel: View {
             UIApplication.shared.isIdleTimerDisabled = true
             startPolling()
         case .failure(let err):
+            cleanupActiveStagingDir()
             errorMessage = err.message
         }
     }
@@ -2612,14 +2790,17 @@ struct ChatMigrationPanel: View {
         progress = nil
         totalCommittedMessages = 0
         totalCachedMedia = 0
+        cleanupActiveStagingDir()
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("litetalk-migration-\(info.ticketId)", isDirectory: true)
+        activeStagingDir = stagingDir
         switch await workspace.startPhoneMigration(ticketId: info.ticketId, stagingDir: stagingDir.path) {
         case .success:
             isImporting = true
             UIApplication.shared.isIdleTimerDisabled = true
             startPolling()
         case .failure(let err):
+            cleanupActiveStagingDir()
             errorMessage = err.message
         }
     }
@@ -2640,6 +2821,7 @@ struct ChatMigrationPanel: View {
                     isImporting = false
                     UIApplication.shared.isIdleTimerDisabled = false
                     await workspace.cancelPhoneMigration()
+                    cleanupActiveStagingDir()
                     return false
                 }
             }
@@ -2652,12 +2834,14 @@ struct ChatMigrationPanel: View {
             errorMessage = err
             isImporting = false
             UIApplication.shared.isIdleTimerDisabled = false
+            cleanupActiveStagingDir()
             return false
         }
         let drainedAll = batch.isEmpty && media.isEmpty
         if p.finished || p.cancelled || (!p.active && drainedAll) {
             isImporting = false
             UIApplication.shared.isIdleTimerDisabled = false
+            cleanupActiveStagingDir()
             return false
         }
         return true
@@ -2680,6 +2864,7 @@ struct ChatMigrationPanel: View {
                         progress = nil
                     }
                     UIApplication.shared.isIdleTimerDisabled = false
+                    cleanupActiveStagingDir()
                     return
                 }
             }
@@ -2698,6 +2883,47 @@ struct ChatMigrationPanel: View {
         UIApplication.shared.isIdleTimerDisabled = false
         if let workspace, case .success(let p) = await workspace.pollPhoneMigration() {
             progress = p
+        }
+        cleanupActiveStagingDir()
+    }
+
+    private func cleanupActiveStagingDir() {
+        if let dir = activeStagingDir {
+            Self.cleanupMigrationTempItem(dir)
+            activeStagingDir = nil
+        }
+    }
+
+    private static func cleanupMigrationTempItem(_ url: URL?) {
+        guard let url else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.path
+        let target = url.standardizedFileURL
+        let targetPath = target.path
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/"
+        guard targetPath.hasPrefix(prefix) else { return }
+        let name = target.lastPathComponent
+        guard name.hasPrefix("litetalk-migration-") || name.hasPrefix("litetalk-full-backup-") else { return }
+        try? fm.removeItem(at: target)
+    }
+
+    private static func pruneStaleMigrationTempItems(maxAge: TimeInterval = 24 * 3600) {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let now = Date()
+        for item in items {
+            let name = item.lastPathComponent
+            guard name.hasPrefix("litetalk-migration-") || name.hasPrefix("litetalk-full-backup-") else { continue }
+            let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let stamp = vals?.contentModificationDate ?? vals?.creationDate
+            if let stamp, now.timeIntervalSince(stamp) > maxAge {
+                cleanupMigrationTempItem(item)
+            }
         }
     }
 
@@ -2811,6 +3037,9 @@ struct ChatMigrationPanel: View {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("litetalk-full-backup-\(payloadSha256.prefix(8)).json")
         do {
+            if let prev = exportURL, prev.standardizedFileURL != url.standardizedFileURL {
+                Self.cleanupMigrationTempItem(prev)
+            }
             try data.write(to: url, options: .atomic)
             exportURL = url
             backupDocument = LocalBackupJSONDocument(data: data)
@@ -2827,8 +3056,20 @@ struct ChatMigrationPanel: View {
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            archiveStatusMessage = AppLanguage.text("无法读取所选备份文件")
+        let maxBackupArchiveBytes = 256 * 1024 * 1024
+        if let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]) {
+            if vals.isRegularFile == false {
+                archiveStatusMessage = AppLanguage.text("所选路径不是有效的备份文件")
+                return
+            }
+            if let fileSize = vals.fileSize, fileSize > maxBackupArchiveBytes {
+                archiveStatusMessage = AppLanguage.text("备份文件超过 256 MB 安全读取上限")
+                return
+            }
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count <= maxBackupArchiveBytes else {
+            archiveStatusMessage = AppLanguage.text("无法读取所选备份文件或文件过大")
             return
         }
 
@@ -4112,21 +4353,53 @@ final class WeRunHealthKitManager {
             let now = Date()
             let startOfDay = Calendar.current.startOfDay(for: now)
             let predicate = HKQuery.predicateForSamples(withStart: startOfDay, end: now, options: .strictStartDate)
-            let steps: UInt32 = try await withCheckedThrowingContinuation { continuation in
-                let query = HKStatisticsQuery(
-                    quantityType: stepType,
-                    quantitySamplePredicate: predicate,
-                    options: .cumulativeSum
-                ) { _, statistics, error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                        return
-                    }
-                    let count = statistics?.sumQuantity()?.doubleValue(for: .count()) ?? 0
-                    let clamped = UInt32(max(0, min(Double(UInt32.max), count.rounded(.down))))
-                    continuation.resume(returning: clamped)
+            final class StepsQueryGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var cont: CheckedContinuation<UInt32, Error>?
+                private var activeQuery: HKStatisticsQuery?
+                private let store: HKHealthStore
+
+                init(store: HKHealthStore) { self.store = store }
+
+                func start(query: HKStatisticsQuery, continuation: CheckedContinuation<UInt32, Error>) {
+                    lock.lock()
+                    self.cont = continuation
+                    self.activeQuery = query
+                    lock.unlock()
+                    store.execute(query)
                 }
-                self.healthStore.execute(query)
+
+                func finish(_ result: Result<UInt32, Error>, cancelQuery: Bool = false) {
+                    lock.lock()
+                    let pending = cont
+                    let running = cancelQuery ? activeQuery : nil
+                    cont = nil
+                    activeQuery = nil
+                    lock.unlock()
+                    if let running { store.stop(running) }
+                    pending?.resume(with: result)
+                }
+            }
+            let gate = StepsQueryGate(store: self.healthStore)
+            let steps: UInt32 = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let query = HKStatisticsQuery(
+                        quantityType: stepType,
+                        quantitySamplePredicate: predicate,
+                        options: .cumulativeSum
+                    ) { _, statistics, error in
+                        if let error {
+                            gate.finish(.failure(error))
+                            return
+                        }
+                        let count = statistics?.sumQuantity()?.doubleValue(for: .count()) ?? 0
+                        let clamped = UInt32(max(0, min(Double(UInt32.max), count.rounded(.down))))
+                        gate.finish(.success(clamped))
+                    }
+                    gate.start(query: query, continuation: continuation)
+                }
+            } onCancel: {
+                gate.finish(.failure(CancellationError()), cancelQuery: true)
             }
             todaySteps = steps
             statusText = AppLanguage.text("HealthKit 今日步数：\(steps) 步")
@@ -4208,15 +4481,52 @@ final class WeRunHealthKitManager {
         }
         let now = Date()
         let startOfDay = Calendar.current.startOfDay(for: now)
-        let result: Result<UInt32, Error> = await withCheckedContinuation { continuation in
-            let pedometer = CMPedometer()
-            pedometer.queryPedometerData(from: startOfDay, to: now) { data, error in
-                if let error {
-                    continuation.resume(returning: .failure(error))
-                } else {
-                    continuation.resume(returning: .success(data?.numberOfSteps.uint32Value ?? 0))
+        final class PedometerQueryGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pedometer: CMPedometer?
+            private var continuation: CheckedContinuation<Result<UInt32, Error>, Never>?
+
+            func query(from start: Date, to end: Date, continuation: CheckedContinuation<Result<UInt32, Error>, Never>) {
+                let instance = CMPedometer()
+                lock.lock()
+                self.pedometer = instance
+                self.continuation = continuation
+                lock.unlock()
+
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
+                    self?.finish(.failure(NSError(
+                        domain: "WeRunCoreMotion",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "运动传感器计步读取超时"]
+                    )))
+                }
+
+                instance.queryPedometerData(from: start, to: end) { [self] data, error in
+                    if let error {
+                        self.finish(.failure(error))
+                    } else {
+                        self.finish(.success(data?.numberOfSteps.uint32Value ?? 0))
+                    }
                 }
             }
+
+            func finish(_ outcome: Result<UInt32, Error>) {
+                lock.lock()
+                let waiter = continuation
+                continuation = nil
+                pedometer = nil
+                lock.unlock()
+                waiter?.resume(returning: outcome)
+            }
+        }
+
+        let gate = PedometerQueryGate()
+        let result: Result<UInt32, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.query(from: startOfDay, to: now, continuation: continuation)
+            }
+        } onCancel: {
+            gate.finish(.failure(CancellationError()))
         }
         switch result {
         case .success(let steps):

@@ -536,6 +536,105 @@ fn mount_cached<'a>(
     missing
 }
 
+fn extended_lib_enabled(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => !s.trim().is_empty() && s != "false",
+        serde_json::Value::Object(_) => true,
+        _ => false,
+    }
+}
+
+fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn declared_extended_libs(pkg: &MiniProgramPackage) -> Vec<&'static str> {
+    let mut libs = Vec::new();
+    let mut inspect_obj = |obj: Option<&serde_json::Value>| {
+        let Some(ext) = obj.and_then(|v| v.as_object()) else {
+            return;
+        };
+        if ext.get("weui").is_some_and(extended_lib_enabled) && !libs.contains(&"wxfa43a4a7041a84de")
+        {
+            libs.push("wxfa43a4a7041a84de");
+        }
+        if ext.get("kbone").is_some_and(extended_lib_enabled)
+            && !libs.contains(&"wx0354ba48aadc0ab2")
+        {
+            libs.push("wx0354ba48aadc0ab2");
+        }
+    };
+    inspect_obj(pkg.config.extra.get("useExtendedLib"));
+    for sp in &pkg.config.sub_packages {
+        inspect_obj(sp.extra.get("useExtendedLib"));
+    }
+
+    if !libs.contains(&"wxfa43a4a7041a84de")
+        && pkg.get_file("/miniprogram_npm/weui-miniprogram/icon/icon.js").is_none()
+        && pkg
+            .get_file("/miniprogram_npm/weui-miniprogram/half-screen-dialog/half-screen-dialog.js")
+            .is_none()
+    {
+        const WEUI_NEEDLE: &[u8] = b"miniprogram_npm/weui-miniprogram/";
+        let mut found = [
+            "/app-config.json",
+            "/app-service.js",
+            "/appservice.app.js",
+            "/common.app.js",
+        ]
+        .iter()
+        .any(|path| pkg.get_file(path).is_some_and(|b| contains_ascii(b, WEUI_NEEDLE)));
+        if !found {
+            for sp in &pkg.config.sub_packages {
+                let root = sp.root.trim().trim_matches('/');
+                if root.is_empty() {
+                    continue;
+                }
+                if ["app-service.js", "appservice.app.js", "common.app.js"]
+                    .iter()
+                    .any(|name| {
+                        let p = format!("/{root}/{name}");
+                        pkg.get_file(&p).is_some_and(|b| contains_ascii(b, WEUI_NEEDLE))
+                    })
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if found {
+            libs.push("wxfa43a4a7041a84de");
+        }
+    }
+
+    if !libs.contains(&"wx0354ba48aadc0ab2") {
+        if pkg.get_file("/app-config.json").is_some_and(|b| {
+            contains_ascii(b, b"miniprogram_npm/kbone") || contains_ascii(b, b"kbone-ui")
+        }) {
+            libs.push("wx0354ba48aadc0ab2");
+        }
+    }
+    libs
+}
+
+fn has_mounted_plugin_or_weui(pkg: &MiniProgramPackage, provider: &str) -> bool {
+    let p1 = format!("/__plugins__/{provider}/");
+    let p2 = format!("/__extended__/{provider}/");
+    if pkg
+        .files
+        .keys()
+        .any(|k| k.starts_with(&p1) || k.starts_with(&p2))
+    {
+        return true;
+    }
+    provider == "wxfa43a4a7041a84de"
+        && (pkg.get_file("/miniprogram_npm/weui-miniprogram/icon/icon.js").is_some()
+            || pkg
+                .get_file("/miniprogram_npm/weui-miniprogram/half-screen-dialog/half-screen-dialog.js")
+                .is_some())
+}
+
 pub(crate) async fn mount(
     rpc: &ExtensionRpcSession,
     launch: &MiniProgramLaunchContext,
@@ -548,9 +647,118 @@ pub(crate) async fn mount(
 ) {
     if !crate::runtime::is_mini_game(pkg) {
         // Ordinary page plugins keep their existing service/view lifecycle.
+        let needed_ext = declared_extended_libs(pkg);
+        let missing_ext_pin = needed_ext.iter().any(|provider| {
+            !has_mounted_plugin_or_weui(pkg, provider)
+                && !meta
+                    .plugins
+                    .iter()
+                    .any(|p| p.provider == *provider && p.inner_version > 0)
+        });
+        if missing_ext_pin
+            && !launch.is_built_in_demo
+            && launch.local_wxapkg_base64.is_none()
+            && launch.version_type == 0
+            && !launch.app_id.is_empty()
+        {
+            match tokio::time::timeout(
+                Duration::from_millis(4000),
+                rpc_wxa_attr_sync(
+                    rpc,
+                    launch.username.as_deref(),
+                    Some(&launch.app_id),
+                    launch.scene,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(fresh)) if !fresh.plugins.is_empty() => {
+                    let fresh_count = fresh.plugins.len();
+                    for pl in fresh.plugins {
+                        if let Some(existing) =
+                            meta.plugins.iter_mut().find(|p| p.provider == pl.provider)
+                        {
+                            if existing.inner_version == 0 && pl.inner_version > 0 {
+                                existing.inner_version = pl.inner_version;
+                            }
+                            if existing.md5.is_empty() && !pl.md5.is_empty() {
+                                existing.md5 = pl.md5;
+                            }
+                            if existing.prefix_path.is_empty() && !pl.prefix_path.is_empty() {
+                                existing.prefix_path = pl.prefix_path;
+                            }
+                        } else {
+                            meta.plugins.push(pl);
+                        }
+                    }
+                    meta.has_separated_plugins |= fresh.has_separated_plugins;
+                    if let Some(c) = cache {
+                        let _ = c.save_attr(meta);
+                    }
+                    if let Some(p) = progress {
+                        p.log("plugins", format!("attr_refresh plugins={fresh_count}"));
+                    }
+                }
+                Ok(Ok(_)) => {
+                    if let Some(p) = progress {
+                        p.log("plugins", "attr_refresh plugins=0");
+                    }
+                }
+                Ok(Err(e)) => {
+                    if let Some(p) = progress {
+                        p.log("plugins", format!("attr_refresh err={e:#}"));
+                    }
+                }
+                Err(_) => {
+                    if let Some(p) = progress {
+                        p.log("plugins", "attr_refresh timeout");
+                    }
+                }
+            }
+        }
         for item in &meta.plugins {
-            if let Ok(other) = fetch_plugin_package_cached(rpc, launch, item, cache).await {
-                pkg.merge_plugin(&item.provider, other);
+            match fetch_plugin_package_cached(rpc, launch, item, cache).await {
+                Ok(other) => {
+                    let count = other.files.len();
+                    pkg.merge_plugin(&item.provider, other);
+                    if let Some(p) = progress {
+                        p.log(
+                            "plugins",
+                            format!("mounted {} v{} files={count}", item.provider, item.inner_version),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(p) = progress {
+                        p.log(
+                            "plugins",
+                            format!("mount failed {} v{}: {e:#}", item.provider, item.inner_version),
+                        );
+                    }
+                }
+            }
+        }
+        for provider in needed_ext {
+            if has_mounted_plugin_or_weui(pkg, provider) {
+                continue;
+            }
+            let synth = WxaPluginInfo {
+                provider: provider.to_string(),
+                ..Default::default()
+            };
+            match fetch_plugin_package_cached(rpc, launch, &synth, cache).await {
+                Ok(other) => {
+                    let count = other.files.len();
+                    pkg.merge_plugin(provider, other);
+                    if let Some(p) = progress {
+                        p.log("plugins", format!("mounted extendedLib {provider} files={count}"));
+                    }
+                }
+                Err(e) => {
+                    if let Some(p) = progress {
+                        p.log("plugins", format!("extendedLib {provider} failed: {e:#}"));
+                    }
+                }
             }
         }
         return;
@@ -719,10 +927,15 @@ fn check_download(
     if item.is_patch || item.is_zstd {
         return Err("deliveryEncoding");
     }
+    let is_ext = crate::runtime::is_extended_lib_provider(&plugin.provider);
+    let valid_type = matches!(item.package_type, 0 | 6) || (is_ext && item.package_type == 16);
+    let valid_mod = item.module_name.is_empty()
+        || item.module_name == "__PLUGINCODE__"
+        || (is_ext && item.module_name == "__EXTENDED__");
     if (!item.package_app_id.is_empty() && item.package_app_id != plugin.provider)
         || item.package_version_type.is_some_and(|ty| ty != 0)
-        || !matches!(item.package_type, 0 | 6)
-        || (!item.module_name.is_empty() && item.module_name != "__PLUGINCODE__")
+        || !valid_type
+        || !valid_mod
     {
         return Err("deliveryIdentity");
     }
@@ -1152,5 +1365,47 @@ mod tests {
         );
         assert_eq!(plan(&pkg, Some(&meta))["plugins"][0]["state"], "available");
         assert_eq!(plan(&pkg, None)["plugins"][0]["state"], "versionMismatch");
+    }
+
+    #[test]
+    fn declared_extended_libs_detects_weui_from_using_components_without_use_extended_lib() {
+        let config = json!({
+            "pages": ["pages/index/index"],
+            "page": {
+                "pages/index/index.html": {
+                    "window": {
+                        "usingComponents": {
+                            "mp-dialog": "miniprogram_npm/weui-miniprogram/half-screen-dialog/half-screen-dialog"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let raw = MiniProgramPackage::build_plain_wxapkg(&[
+            ("/app-config.json", config.as_bytes()),
+            ("/app-service.js", b"void 0"),
+        ])
+        .unwrap();
+        let mut pkg = MiniProgramPackage::from_plain_wxapkg(&raw, HOST).unwrap();
+        assert_eq!(declared_extended_libs(&pkg), vec!["wxfa43a4a7041a84de"]);
+
+        pkg.files.insert(
+            "/miniprogram_npm/weui-miniprogram/half-screen-dialog/half-screen-dialog.js"
+                .to_string(),
+            b"Component({})".to_vec(),
+        );
+        assert!(declared_extended_libs(&pkg).is_empty());
+
+        let raw_js = MiniProgramPackage::build_plain_wxapkg(&[
+            ("/app-config.json", br#"{"pages":["pages/index/index"]}"#),
+            (
+                "/appservice.app.js",
+                br#"define("components/nav/nav", "miniprogram_npm/weui-miniprogram/navigation-bar/navigation-bar");"#,
+            ),
+        ])
+        .unwrap();
+        let pkg_js = MiniProgramPackage::from_plain_wxapkg(&raw_js, HOST).unwrap();
+        assert_eq!(declared_extended_libs(&pkg_js), vec!["wxfa43a4a7041a84de"]);
     }
 }

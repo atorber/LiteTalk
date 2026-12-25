@@ -1040,4 +1040,17 @@ final class MiniProgramContractTests: XCTestCase {
         XCTAssertTrue(policy.allows(try XCTUnwrap(URL(string: "https://tenpay.wechatpay.cn/userroll/readtemplate?t=userroll/index_tmpl")), for: .business))
         XCTAssertTrue(policy.allows(try XCTUnwrap(URL(string: "https://payapp.wechatpay.cn/mchqcplatform/outerapi/mmpaymchqcweb/BankTradeQuery/index.html")), for: .business))
     }
+
+    func testNetworkManagerDeallocatesWithoutExplicitCancelAll() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("mp-net-deinit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fs = MiniProgramFileSystem(rootDirectory: root)
+        weak var weakManager: MiniProgramNetworkManager?
+        autoreleasepool {
+            let manager = MiniProgramNetworkManager(fileSystem: fs, appId: "wx_deinit_test", appVersion: 1) { _, _ in }
+            weakManager = manager
+            XCTAssertNotNil(weakManager)
+        }
+        XCTAssertNil(weakManager, "MiniProgramNetworkManager must not leak via URLSession strong delegate cycle")
+    }
 }

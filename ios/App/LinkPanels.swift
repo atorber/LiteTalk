@@ -6,21 +6,143 @@ import UIKit
 private let wechatMediaUserAgent =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005123) NetType/WIFI Language/zh_CN"
 
+import ImageIO
+
 @MainActor
 final class MusicArtworkCache {
     static let shared = MusicArtworkCache()
-    private let cache = NSCache<NSURL, UIImage>()
+    private let cache: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 256
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
 
     func image(for url: URL) -> UIImage? {
         cache.object(forKey: url as NSURL)
     }
 
     func store(_ image: UIImage, for url: URL) {
-        cache.setObject(image, forKey: url as NSURL)
+        let cost: Int
+        if let cg = image.cgImage {
+            cost = max(1, cg.bytesPerRow * cg.height)
+        } else {
+            let w = Int(max(1, image.size.width * image.scale))
+            let h = Int(max(1, image.size.height * image.scale))
+            cost = max(1, w * h * 4)
+        }
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
     }
 
     func clear() {
         cache.removeAllObjects()
+    }
+}
+
+enum BoundedRemoteImageFetcher {
+    static func fetchData(
+        for request: URLRequest,
+        maxBytes: Int,
+        session: URLSession = .shared
+    ) async -> Data? {
+        guard maxBytes > 0,
+              let url = request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                return nil
+            }
+            if http.expectedContentLength > Int64(maxBytes) {
+                return nil
+            }
+            let initialCap = http.expectedContentLength > 0
+                ? min(Int(http.expectedContentLength), min(maxBytes, 256 * 1024))
+                : 32 * 1024
+            var data = Data()
+            data.reserveCapacity(initialCap)
+            for try await byte in bytes {
+                if data.count >= maxBytes {
+                    return nil
+                }
+                data.append(byte)
+            }
+            return data.isEmpty ? nil : data
+        } catch {
+            return nil
+        }
+    }
+
+    static func fetchData(
+        from url: URL,
+        maxBytes: Int,
+        timeout: TimeInterval = 15,
+        userAgent: String? = nil,
+        session: URLSession = .shared
+    ) async -> Data? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        if let userAgent {
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        return await fetchData(for: req, maxBytes: maxBytes, session: session)
+    }
+
+    static func decodeDownsampledCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(
+                  data as CFData,
+                  [kCGImageSourceShouldCache: false] as CFDictionary
+              ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    static func decodeDownsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let cg = decodeDownsampledCGImage(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    static func encodeDownsampledJPEG(
+        from data: Data,
+        maxPixelSize: Int,
+        quality: CGFloat = 0.90
+    ) -> Data? {
+        autoreleasepool {
+            guard let cg = decodeDownsampledCGImage(from: data, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                out as CFMutableData,
+                "public.jpeg" as CFString,
+                1,
+                nil
+            ) else {
+                return nil
+            }
+            let props: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: max(0.3, min(1.0, quality)),
+            ]
+            CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return out as Data
+        }
     }
 }
 
@@ -64,7 +186,8 @@ struct MusicArtworkImage: View {
                 loadedURL = url
                 return
             }
-            if let img = await Self.fetchImage(url: url) {
+            let targetPixels = Int(max(128, min(1024, ceil(size * 3))))
+            if let img = await Self.fetchImage(url: url, maxPixelSize: targetPixels) {
                 MusicArtworkCache.shared.store(img, for: url)
                 if !Task.isCancelled {
                     loaded = img
@@ -74,26 +197,26 @@ struct MusicArtworkImage: View {
         }
     }
 
-    private static func fetchImage(url: URL) async -> UIImage? {
+    private static let maxArtworkBytes = 8 * 1024 * 1024
+
+    private static func fetchImage(url: URL, maxPixelSize: Int) async -> UIImage? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
         var candidates = [url]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            if comps.scheme == "http" {
-                comps.scheme = "https"
-                if let alt = comps.url { candidates.append(alt) }
-            } else if comps.scheme == "https" {
-                comps.scheme = "http"
-                if let alt = comps.url { candidates.append(alt) }
+        if scheme == "http", var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.scheme = "https"
+            if let httpsAlt = comps.url {
+                candidates = [httpsAlt, url]
             }
         }
         for candidate in candidates {
             var req = URLRequest(url: candidate)
             req.timeoutInterval = 12
             req.setValue(wechatMediaUserAgent, forHTTPHeaderField: "User-Agent")
-            req.setValue("*/*", forHTTPHeaderField: "Accept")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode),
-               let img = UIImage(data: data) {
+            req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            if let data = await BoundedRemoteImageFetcher.fetchData(for: req, maxBytes: maxArtworkBytes),
+               let img = BoundedRemoteImageFetcher.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
                 return img
             }
         }
@@ -105,6 +228,8 @@ struct MusicArtworkImage: View {
 @Observable
 final class MusicCardAudioPlayer {
     static let shared = MusicCardAudioPlayer()
+    private static let cacheTTL: TimeInterval = 600
+    private static let maxResolvedCacheEntries = 128
 
     private var player: AVPlayer?
     private var endObserver: NSObjectProtocol?
@@ -176,7 +301,8 @@ final class MusicCardAudioPlayer {
             startPlayback(url: direct, key: key)
             return
         }
-        if let cached = resolvedCache[key], Date().timeIntervalSince(cached.fetchedAt) < 600 {
+        pruneResolvedCache()
+        if let cached = resolvedCache[key], Date().timeIntervalSince(cached.fetchedAt) < Self.cacheTTL {
             startPlayback(url: cached.url, key: key)
             return
         }
@@ -192,11 +318,32 @@ final class MusicCardAudioPlayer {
             self.resolvingKey = nil
             self.resolveTask = nil
             if let resolved {
-                self.resolvedCache[key] = (resolved, Date())
+                let now = Date()
+                self.pruneResolvedCache(now: now)
+                if self.resolvedCache.count >= Self.maxResolvedCacheEntries,
+                   self.resolvedCache[key] == nil,
+                   let oldestKey = self.resolvedCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+                    self.resolvedCache.removeValue(forKey: oldestKey)
+                }
+                self.resolvedCache[key] = (resolved, now)
                 self.startPlayback(url: resolved, key: key)
             } else {
                 self.isLoading = false
                 self.lastError = "暂无可播放音频，点击卡片可打开网页"
+            }
+        }
+    }
+
+    private func pruneResolvedCache(now: Date = Date()) {
+        resolvedCache = resolvedCache.filter { now.timeIntervalSince($0.value.fetchedAt) < Self.cacheTTL }
+        if resolvedCache.count > Self.maxResolvedCacheEntries {
+            let overflow = resolvedCache.count - Self.maxResolvedCacheEntries
+            let oldestKeys = resolvedCache
+                .sorted { $0.value.fetchedAt < $1.value.fetchedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for k in oldestKeys {
+                resolvedCache.removeValue(forKey: k)
             }
         }
     }

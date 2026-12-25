@@ -582,22 +582,20 @@ private struct ForwardedItemRow: View {
         }
         .sheet(isPresented: $showVideoPlayer) {
             if let url = downloadedFileURL {
-                NavigationStack {
-                    VideoPlayer(player: AVPlayer(url: url))
-                        .ignoresSafeArea(edges: .bottom)
-                        .navigationTitle(item.title ?? "视频")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { showVideoPlayer = false }
-                            }
-                        }
+                ForwardedVideoPlayerSheet(url: url, title: item.title ?? "视频") {
+                    showVideoPlayer = false
                 }
             }
         }
         .fullScreenCover(item: Binding(get: { openLinkURL.map(ForwardedLinkTarget.init) },
                                       set: { if $0 == nil { openLinkURL = nil } })) { target in
             WeChatWebViewerSheet(initialURL: target.url, workspace: workspace)
+        }
+        .onDisappear {
+            if !showVideoPlayer && !showFullImage && openLinkURL == nil {
+                Self.cleanupForwardedTempFile(downloadedFileURL)
+                downloadedFileURL = nil
+            }
         }
     }
 
@@ -971,6 +969,9 @@ private struct ForwardedItemRow: View {
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("forwarded-\(UUID().uuidString).\(ext)")
             if (try? diskData.write(to: url, options: .atomic)) != nil {
+                if let prev = downloadedFileURL, prev != url {
+                    Self.cleanupForwardedTempFile(prev)
+                }
                 downloadedFileURL = url
                 if isVideo { showVideoPlayer = true }
                 return
@@ -992,10 +993,60 @@ private struct ForwardedItemRow: View {
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("forwarded-\(UUID().uuidString).\(resolvedExt)")
             try bytes.write(to: url, options: .atomic)
+            if let prev = downloadedFileURL, prev != url {
+                Self.cleanupForwardedTempFile(prev)
+            }
             downloadedFileURL = url
             if isVideo { showVideoPlayer = true }
         } catch {
             mediaError = "下载失败，请稍后重试"
+        }
+    }
+
+    private static func cleanupForwardedTempFile(_ url: URL?) {
+        guard let url else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.path
+        let target = url.standardizedFileURL
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : tmpRoot + "/"
+        guard target.path.hasPrefix(prefix), target.lastPathComponent.hasPrefix("forwarded-") else { return }
+        try? fm.removeItem(at: target)
+    }
+}
+
+@MainActor
+private struct ForwardedVideoPlayerSheet: View {
+    let url: URL
+    let title: String
+    let onClose: () -> Void
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let player {
+                    VideoPlayer(player: player)
+                } else {
+                    Color.black
+                }
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", action: onClose)
+                }
+            }
+            .onAppear {
+                if player == nil {
+                    player = AVPlayer(url: url)
+                }
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
         }
     }
 }

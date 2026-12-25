@@ -52,8 +52,35 @@ struct PiliPlusVideoDetailView: View {
     @State private var lightboxURLs: [String] = []
     @State private var lightboxIndex = 0
     @State private var showLightbox = false
+    @State private var isViewActive = false
+    @State private var streamLoadToken = UUID()
 
-    private static var playStreamMemoryCache: [String: PiliPlayStream] = [:]
+    private struct CachedPlayStream {
+        let stream: PiliPlayStream
+        let cachedAt: Date
+    }
+    private static let playStreamCacheTTL: TimeInterval = 20 * 60
+    private static let playStreamCacheMaxCount = 32
+    private static var playStreamMemoryCache: [String: CachedPlayStream] = [:]
+
+    private static func cachedPlayStream(for key: String) -> PiliPlayStream? {
+        guard let entry = playStreamMemoryCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.cachedAt) > playStreamCacheTTL {
+            playStreamMemoryCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.stream
+    }
+
+    private static func storeCachedPlayStream(_ stream: PiliPlayStream, for key: String) {
+        let now = Date()
+        playStreamMemoryCache = playStreamMemoryCache.filter { now.timeIntervalSince($0.value.cachedAt) <= playStreamCacheTTL }
+        if playStreamMemoryCache.count >= playStreamCacheMaxCount,
+           let oldestKey = playStreamMemoryCache.min(by: { $0.value.cachedAt < $1.value.cachedAt })?.key {
+            playStreamMemoryCache.removeValue(forKey: oldestKey)
+        }
+        playStreamMemoryCache[key] = CachedPlayStream(stream: stream, cachedAt: now)
+    }
 
     // Sheets & Nav
     @State private var sharePayload: PiliSharePayload?
@@ -309,13 +336,19 @@ struct PiliPlusVideoDetailView: View {
         .navigationDestination(item: $selectedRelatedVideo) { nextVideo in
             PiliPlusVideoDetailView(video: nextVideo, store: store, workspace: workspace, onSearchTag: onSearchTag)
         }
+        .onAppear {
+            isViewActive = true
+        }
         .task(id: initialVideo.id) {
+            isViewActive = true
+            streamLoadToken = UUID()
             groupStore.switchAccount(workspace?.account)
             playerController.onPlaybackEnded = { handlePlaybackEnded() }
             if commentInput.isEmpty, initialVideo.aid > 0 {
                 commentInput = PiliReplyDraftStore.shared.load(key: "video_\(initialVideo.aid)")
             }
             await loadAll()
+            guard !Task.isCancelled, isViewActive else { return }
             if settings.snapshot.defaultShowComment, settings.snapshot.showVideoReplies, replies.isEmpty {
                 await loadReplies(reset: true)
             }
@@ -326,6 +359,8 @@ struct PiliPlusVideoDetailView: View {
             }
         }
         .onDisappear {
+            isViewActive = false
+            streamLoadToken = UUID()
             if settings.snapshot.directExitOnBack {
                 selectedParentReply = nil
                 showNotesSheet = false
@@ -1368,6 +1403,7 @@ struct PiliPlusVideoDetailView: View {
                 bvid: initialVideo.bvid,
                 aid: initialVideo.aid
             )
+            guard !Task.isCancelled, isViewActive else { return }
             detail = fetched
             video = fetched.video
             let defaultCID: Int
@@ -1382,10 +1418,12 @@ struct PiliPlusVideoDetailView: View {
             let activeQn = settings.activeQuality(isCellular: PiliNetworkMonitor.shared.isCellular)
             await reloadStream(cid: defaultCID, qn: activeQn, resumeAt: 0)
             let extra = await extraTask
+            guard !Task.isCancelled, isViewActive else { return }
             season = extra.season
             staff = extra.staff
             graphVersion = extra.graphVersion
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError), isViewActive else { return }
             if currentCID > 0 {
                 let activeQn = settings.activeQuality(isCellular: PiliNetworkMonitor.shared.isCellular)
                 await reloadStream(cid: currentCID, qn: activeQn, resumeAt: 0)
@@ -1397,11 +1435,14 @@ struct PiliPlusVideoDetailView: View {
     }
 
     private func reloadStream(cid: Int, qn: Int, resumeAt: Double) async {
+        guard !Task.isCancelled, isViewActive else { return }
         guard cid > 0 else {
             playerController.isBuffering = false
             playerController.errorMessage = "缺少视频分P CID"
             return
         }
+        let token = UUID()
+        streamLoadToken = token
         playerController.currentCID = cid
         playerController.currentBVID = video.bvid
         playerController.mediaTitle = video.title
@@ -1435,6 +1476,7 @@ struct PiliPlusVideoDetailView: View {
                     audioFile: local.audioURL,
                     audioOnly: playerController.audioOnlyMode
                 )
+                guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
                 playerController.configurePlaybackURL(
                     url: localURL,
                     quality: qn,
@@ -1446,7 +1488,8 @@ struct PiliPlusVideoDetailView: View {
                     resumeAt: resumeAt
                 )
             } else if settings.snapshot.cachePlayInfo,
-                      let cached = Self.playStreamMemoryCache["\(video.bvid)_\(cid)_\(qn)"] {
+                      let cached = Self.cachedPlayStream(for: "\(video.bvid)_\(cid)_\(qn)") {
+                guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
                 playerController.configure(stream: cached, title: video.title, artist: video.authorName, resumeAt: resumeAt)
             } else if settings.snapshot.preferDASH,
                       let dash = try? await PiliPlusAPIClient.shared.fetchDashPlayStream(
@@ -1463,6 +1506,7 @@ struct PiliPlusVideoDetailView: View {
                           preferredCDN: settings.snapshot.preferredCDN,
                           audioIgnoreCDN: settings.snapshot.audioIgnoreCDN
                       ) {
+                guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
                 playerController.configurePlaybackURL(
                     url: proxyURL,
                     quality: dash.quality,
@@ -1480,35 +1524,45 @@ struct PiliPlusVideoDetailView: View {
                     cid: cid,
                     qn: qn
                 )
+                guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
                 if settings.snapshot.cachePlayInfo {
-                    Self.playStreamMemoryCache["\(video.bvid)_\(cid)_\(qn)"] = stream
+                    Self.storeCachedPlayStream(stream, for: "\(video.bvid)_\(cid)_\(qn)")
                 }
                 playerController.configure(stream: stream, title: video.title, artist: video.authorName, resumeAt: resumeAt)
             }
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError), isViewActive, streamLoadToken == token else { return }
             playerController.isBuffering = false
             playerController.errorMessage = error.localizedDescription
         }
 
         let segDm = await dmSegTask
+        guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
         if !segDm.isEmpty {
             playerController.setDanmakuItems(segDm)
         } else {
             let xmlDm = await dmXMLTask
+            guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
             if !xmlDm.isEmpty {
                 playerController.setDanmakuItems(xmlDm)
             } else if let offlineDm = downloads.loadLocalDanmaku(for: video.bvid, cid: cid) {
                 playerController.setDanmakuItems(offlineDm)
             }
         }
-        playerController.onlineCountText = await onlineTask
+        let onlineCount = await onlineTask
         let v2 = await v2Task
+        let shot = await shotTask
+        let sponsor = await sponsorTask
+        guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
+        playerController.onlineCountText = onlineCount
         playerController.chapters = v2.chapters
         playerController.setSubtitles(v2.subtitles)
-        playerController.videoshot = await shotTask
-        playerController.sponsorSegments = await sponsorTask
+        playerController.videoshot = shot
+        playerController.sponsorSegments = sponsor
         if settings.snapshot.enableAISummary, aiSummary == nil, video.authorMid > 0 {
-            aiSummary = await PiliPlusAPIClient.shared.fetchAISummary(bvid: video.bvid, cid: cid, upMid: video.authorMid)
+            let fetchedSummary = await PiliPlusAPIClient.shared.fetchAISummary(bvid: video.bvid, cid: cid, upMid: video.authorMid)
+            guard !Task.isCancelled, isViewActive, streamLoadToken == token else { return }
+            aiSummary = fetchedSummary
         }
     }
 
@@ -2180,6 +2234,8 @@ struct PiliPlusLivePlayerView: View {
     @State private var masterInfoText = ""
     @State private var settings = PiliPlusSettingsStore.shared
     @State private var liveHeartbeatTask: Task<Void, Never>?
+    @State private var isViewActive = false
+    @State private var liveSessionToken = UUID()
     @State private var sharePayload: PiliSharePayload?
     @State private var toastText: String?
 
@@ -2190,10 +2246,9 @@ struct PiliPlusLivePlayerView: View {
             PiliPlusPlayerView(
                 controller: playerController,
                 onSelectQuality: { qn in
+                    let token = liveSessionToken
                     Task {
-                        if let stream = try? await PiliPlusAPIClient.shared.fetchLivePlayURL(roomId: room.roomid, qn: qn) {
-                            playerController.configure(stream: stream, title: room.title, artist: room.uname)
-                        }
+                        await switchLiveQuality(qn: qn, token: token)
                     }
                 },
                 onQuickShare: { sharePayload = .live(room) },
@@ -2304,10 +2359,18 @@ struct PiliPlusLivePlayerView: View {
         .navigationDestination(isPresented: $showAnchorSpace) {
             PiliPlusFullUserSpaceView(mid: room.uid, store: store, workspace: workspace)
         }
+        .onAppear {
+            isViewActive = true
+        }
         .task {
-            await startLiveSession()
+            isViewActive = true
+            let token = UUID()
+            liveSessionToken = token
+            await startLiveSession(token: token)
         }
         .onDisappear {
+            isViewActive = false
+            liveSessionToken = UUID()
             liveHeartbeatTask?.cancel()
             liveHeartbeatTask = nil
             socket.disconnect()
@@ -2572,8 +2635,11 @@ struct PiliPlusLivePlayerView: View {
         }
     }
 
-    private func switchLiveQuality(qn: Int) async {
+    private func switchLiveQuality(qn: Int, token: UUID? = nil) async {
+        let expectedToken = token ?? liveSessionToken
+        guard !Task.isCancelled, isViewActive, liveSessionToken == expectedToken else { return }
         if let stream = try? await PiliPlusAPIClient.shared.fetchLivePlayURL(roomId: room.roomid, qn: qn) {
+            guard !Task.isCancelled, isViewActive, liveSessionToken == expectedToken else { return }
             let rewrittenStr = PiliCDNHelper.rewrite(urlString: stream.url.absoluteString, preferredCDNName: settings.snapshot.livePreferredCDN)
             let rewritten = URL(string: rewrittenStr) ?? stream.url
             playerController.configurePlaybackURL(
@@ -2588,11 +2654,14 @@ struct PiliPlusLivePlayerView: View {
         }
     }
 
-    private func startLiveSession() async {
+    private func startLiveSession(token: UUID) async {
+        guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
         playerController.danmakuEnabled = settings.snapshot.enableShowLiveDanmaku
         let initialQn = settings.activeLiveQuality(isCellular: PiliNetworkMonitor.shared.isCellular)
-        await switchLiveQuality(qn: initialQn)
+        await switchLiveQuality(qn: initialQn, token: token)
+        guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
         await PiliPlusAPIClient.shared.reportLiveRoomEntry(roomID: room.roomid)
+        guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
 
         async let history = PiliPlusAPIClient.shared.fetchLiveDanmakuHistory(roomID: room.roomid)
         async let scs = PiliPlusAPIClient.shared.fetchLiveSuperChats(roomID: room.roomid)
@@ -2602,17 +2671,25 @@ struct PiliPlusLivePlayerView: View {
         async let medalWall = PiliPlusAPIClient.shared.fetchLiveMedalWall(targetID: room.uid)
         _ = await PiliPlusAPIClient.shared.fetchLiveConfigPlugs()
 
-        for evt in await history { socket.appendLocal(evt) }
-        superChats = await scs
+        let fetchedHistory = await history
+        let fetchedScs = await scs
+        let fetchedEmo = await emo
+        let fetchedRank = await rank
+        let fetchedMaster = await master
+        let fetchedMedals = await medalWall
+        guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
+
+        for evt in fetchedHistory { socket.appendLocal(evt) }
+        superChats = fetchedScs
         let scale = max(0.3, settings.snapshot.superChatDurationScale)
         let nowSec = Date().timeIntervalSince1970
         playerController.liveSuperChats = settings.snapshot.superChatDisplayModeRaw == "list" ? [] : superChats.filter { sc in
             sc.endTime <= 0 || (sc.startTime + (sc.endTime - sc.startTime) * scale) >= nowSec
         }
-        emoteGroups = await emo
-        contributionRank = await rank
-        masterInfoText = await master
-        let wallCount = (await medalWall).count
+        emoteGroups = fetchedEmo
+        contributionRank = fetchedRank
+        masterInfoText = fetchedMaster
+        let wallCount = fetchedMedals.count
         if wallCount > 0 && !masterInfoText.isEmpty {
             masterInfoText += " · \(wallCount)枚勋章"
         }
@@ -2620,16 +2697,20 @@ struct PiliPlusLivePlayerView: View {
         if settings.snapshot.autoWearLiveMedal, room.uid > 0 {
             Task {
                 if let medals = try? await PiliPlusAPIClient.shared.fetchFansMedals(),
+                   isViewActive,
+                   liveSessionToken == token,
                    let matched = medals.first(where: { $0.targetID == room.uid && !$0.isWearing }) {
                     try? await PiliPlusAPIClient.shared.wearFansMedal(medalID: matched.medalID, wear: true)
+                    guard isViewActive, liveSessionToken == token else { return }
                     toastText = "已自动佩戴「\(matched.medalName)」粉丝牌"
                 }
             }
         }
 
+        guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
         liveHeartbeatTask?.cancel()
         liveHeartbeatTask = Task {
-            while !Task.isCancelled {
+            while !Task.isCancelled, isViewActive, liveSessionToken == token {
                 await PiliPlusAPIClient.shared.sendLiveTraceHeartbeat(roomID: room.roomid)
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -2637,6 +2718,7 @@ struct PiliPlusLivePlayerView: View {
 
         if let dmInfo = try? await PiliPlusAPIClient.shared.fetchLiveDanmuToken(roomID: room.roomid) {
             let uid = Int(await PiliPlusAPIClient.shared.currentCredentials().dedeUserID) ?? 0
+            guard !Task.isCancelled, isViewActive, liveSessionToken == token else { return }
             socket.connect(roomID: room.roomid, uid: uid, token: dmInfo.token, host: dmInfo.host, wssPort: dmInfo.wssPort)
         }
     }

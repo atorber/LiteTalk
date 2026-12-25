@@ -9,6 +9,7 @@ private struct TabIconRow: View {
     let title: String
     var badge: Int = 0
     var badgeText: String?
+    var showDot: Bool = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -25,6 +26,8 @@ private struct TabIconRow: View {
             } else if let badgeText {
                 Text(verbatim: badgeText).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 2).background(Color.red, in: Capsule())
+            } else if showDot {
+                Circle().fill(Color.red).frame(width: 8, height: 8)
             }
         }
     }
@@ -58,7 +61,8 @@ struct DiscoverTabView: View {
                         MomentsPanel(workspace: native)
                     } label: {
                         TabIconRow(symbol: "camera.aperture", color: TabPalette.yellow, title: AppLanguage.text("朋友圈"),
-                                   badge: native.momentsFeed.interactionsState.unreadIds.count)
+                                   badge: native.momentsFeed.interactionsState.unreadIds.count,
+                                   showDot: native.momentsFeed.hasUnreadFriendFeed)
                     }
                 }
             }

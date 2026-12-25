@@ -313,6 +313,8 @@ struct PictureSubmission {
     var imageGroupCount: Int? = nil
     var quoteServerID: String? = nil
     var quoteCreatedAt: UInt32? = nil
+    var quoteBody: String? = nil
+    var quotePartialText: String? = nil
 }
 
 @MainActor

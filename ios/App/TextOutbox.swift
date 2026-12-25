@@ -591,6 +591,7 @@ struct QuoteOriginal: Equatable {
     let outgoing: Bool
     var groupSenderID: String? = nil
     var messageType: UInt32 = 1
+    var partialText: String? = nil
 }
 
 /// A phone review binds the original, exact roster identities and names.

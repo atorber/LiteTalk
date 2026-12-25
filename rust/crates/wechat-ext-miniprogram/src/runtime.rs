@@ -237,12 +237,27 @@ pub fn build_wx_config_json(
     val
 }
 
+pub(crate) fn is_extended_lib_provider(provider: &str) -> bool {
+    matches!(provider, "wxfa43a4a7041a84de" | "wx0354ba48aadc0ab2")
+}
+
+fn extended_lib_enabled(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => !s.trim().is_empty() && s != "false",
+        serde_json::Value::Object(_) => true,
+        _ => false,
+    }
+}
+
 pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Value> {
     let mut providers: Vec<String> = pkg
         .files
         .keys()
         .filter_map(|k| {
-            let rest = k.strip_prefix("/__plugins__/")?;
+            let rest = k
+                .strip_prefix("/__plugins__/")
+                .or_else(|| k.strip_prefix("/__extended__/"))?;
             let provider = rest.split('/').next().filter(|s| !s.is_empty())?;
             Some(provider.to_string())
         })
@@ -265,6 +280,17 @@ pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Va
             }
         }
     }
+    let root_ext = pkg
+        .config
+        .extra
+        .get("useExtendedLib")
+        .and_then(|v| v.as_object());
+    let root_weui = root_ext
+        .and_then(|m| m.get("weui"))
+        .is_some_and(extended_lib_enabled);
+    let root_kbone = root_ext
+        .and_then(|m| m.get("kbone"))
+        .is_some_and(extended_lib_enabled);
     for sp in &pkg.config.sub_packages {
         let norm_root = format!("/{}", sp.root.trim().trim_matches('/'));
         if norm_root == "/" {
@@ -277,6 +303,18 @@ pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Va
                 }
             }
         }
+        if let Some(ext) = sp.extra.get("useExtendedLib").and_then(|v| v.as_object()) {
+            if !root_weui && ext.get("weui").is_some_and(extended_lib_enabled) {
+                subpkg_by_provider
+                    .entry("wxfa43a4a7041a84de".to_string())
+                    .or_insert_with(|| format!("{norm_root}/"));
+            }
+            if !root_kbone && ext.get("kbone").is_some_and(extended_lib_enabled) {
+                subpkg_by_provider
+                    .entry("wx0354ba48aadc0ab2".to_string())
+                    .or_insert_with(|| format!("{norm_root}/"));
+            }
+        }
     }
 
     providers
@@ -286,9 +324,14 @@ pub fn collect_separated_plugins(pkg: &MiniProgramPackage) -> Vec<serde_json::Va
                 .get(&provider)
                 .cloned()
                 .unwrap_or_default();
+            let prefix_path = if is_extended_lib_provider(&provider) {
+                String::new()
+            } else {
+                format!("__plugins__/{provider}")
+            };
             json!({
                 "plugin_id": provider,
-                "prefix_path": format!("__plugins__/{provider}"),
+                "prefix_path": prefix_path,
                 "subpackage": subpkg,
             })
         })
@@ -594,9 +637,16 @@ pub fn collect_dual_page_scripts(pkg: &MiniProgramPackage, raw_route: &str) -> s
         let split = has_non_empty(&view);
         let uses_common = has_non_empty(&common);
         let has_frame = frame.is_some();
+        let frame_is_stub = frame
+            .as_deref()
+            .and_then(|path| pkg.get_file(path))
+            .is_some_and(|b| b.len() < 256);
         if !split || !uses_common {
             if let Some(path) = frame {
                 push_unique(&mut scripts, path);
+                if frame_is_stub && !has_non_empty(&style) && has_inline(&html) {
+                    push_unique(&mut scripts, format!("/__dual__/html_script{html}"));
+                }
             } else if has_inline(&html) {
                 push_unique(&mut scripts, format!("/__dual__/html_script{html}"));
             }
@@ -638,35 +688,53 @@ pub fn collect_dual_page_scripts(pkg: &MiniProgramPackage, raw_route: &str) -> s
         }
     }
 
-    let mut plugin_prefixes: Vec<String> = pkg
+    let mut plugin_entries: Vec<(String, String)> = pkg
         .files
         .keys()
         .filter_map(|k| {
-            let rest = k.strip_prefix("/__plugins__/")?;
+            let (tag, rest) = k
+                .strip_prefix("/__plugins__/")
+                .map(|r| ("/__plugins__/", r))
+                .or_else(|| k.strip_prefix("/__extended__/").map(|r| ("/__extended__/", r)))?;
             let provider = rest.split('/').next().filter(|s| !s.is_empty())?;
-            Some(format!("/__plugins__/{provider}"))
+            Some((provider.to_string(), format!("{tag}{provider}")))
         })
         .collect();
-    plugin_prefixes.sort();
-    plugin_prefixes.dedup();
-    for prefix in plugin_prefixes {
-        let mut found = false;
+    plugin_entries.sort();
+    plugin_entries.dedup();
+    let mut extended_view_scripts: Vec<String> = Vec::new();
+    let mut ordinary_plugin_view_scripts: Vec<String> = Vec::new();
+    for (provider, prefix) in plugin_entries {
+        let target_list = if is_extended_lib_provider(&provider) {
+            &mut extended_view_scripts
+        } else {
+            &mut ordinary_plugin_view_scripts
+        };
         for name in ["app-wxss.js", "page-frame.js", "pageframe.js"] {
             let p = format!("{prefix}/{name}");
             if has_non_empty(&p) {
-                push_unique(&mut scripts, p);
-                found = true;
+                push_unique(target_list, p);
             }
         }
-        if !found {
-            let pf_html = format!("{prefix}/page-frame.html");
-            let wv = format!("{prefix}/webview.app.js");
-            if has_non_empty(&pf_html) {
-                push_unique(&mut scripts, format!("/__dual__/html_script{pf_html}"));
-            } else if has_non_empty(&wv) {
-                push_unique(&mut scripts, wv);
-            }
+        let pf_html = format!("{prefix}/page-frame.html");
+        if has_inline(&pf_html) {
+            push_unique(target_list, format!("/__dual__/html_script{pf_html}"));
         }
+        let wv = format!("{prefix}/webview.app.js");
+        if has_non_empty(&wv) {
+            let common = format!("{prefix}/common.app.js");
+            if has_non_empty(&common) {
+                push_unique(target_list, common);
+            }
+            push_unique(target_list, wv);
+        }
+    }
+    if !extended_view_scripts.is_empty() {
+        extended_view_scripts.extend(scripts);
+        scripts = extended_view_scripts;
+    }
+    for item in ordinary_plugin_view_scripts {
+        push_unique(&mut scripts, item);
     }
 
     let page = pkg
@@ -1061,14 +1129,17 @@ pub fn collect_boot_script_groups(pkg: &MiniProgramPackage) -> (Vec<String>, Vec
         }
     }
 
-    // 2. Plugin template / WXSS scripts (`/__plugins__/<provider>/...`)
+    // 2. Plugin template / WXSS scripts (`/__plugins__/<provider>/...` or `/__extended__/<provider>/...`)
     let mut plugin_prefixes: Vec<String> = pkg
         .files
         .keys()
         .filter_map(|k| {
-            let rest = k.strip_prefix("/__plugins__/")?;
+            let (tag, rest) = k
+                .strip_prefix("/__plugins__/")
+                .map(|r| ("/__plugins__/", r))
+                .or_else(|| k.strip_prefix("/__extended__/").map(|r| ("/__extended__/", r)))?;
             let provider = rest.split('/').next().filter(|s| !s.is_empty())?;
-            Some(format!("/__plugins__/{provider}"))
+            Some(format!("{tag}{provider}"))
         })
         .collect();
     plugin_prefixes.sort();
@@ -1535,6 +1606,10 @@ fn resolve_plugin_fallback(pkg: &MiniProgramPackage, norm: &str) -> Option<Vec<u
             Some(format!("{stem}/page-frame.js"))
         } else if let Some(stem) = rest.strip_suffix("/page-frame.js") {
             Some(format!("{stem}/pageframe.js"))
+        } else if let Some(stem) = rest.strip_suffix("/appservice.js") {
+            Some(format!("{stem}/app-service.js"))
+        } else if let Some(stem) = rest.strip_suffix("/app-service.js") {
+            Some(format!("{stem}/appservice.js"))
         } else {
             None
         };
@@ -1543,13 +1618,78 @@ fn resolve_plugin_fallback(pkg: &MiniProgramPackage, norm: &str) -> Option<Vec<u
                 return Some(bytes.to_vec());
             }
         }
+        // Split-package fallback: synthesize appservice.js / pageframe.js when only
+        // modular entries (`common.app.js` + `appservice.app.js` / `webview.app.js` / `app-wxss.js`) exist.
+        if let Some(stem) = rest
+            .strip_suffix("/appservice.js")
+            .or_else(|| rest.strip_suffix("/app-service.js"))
+        {
+            let mut combined = Vec::new();
+            for name in ["common.app.js", "appservice.app.js"] {
+                if let Some(bytes) = pkg
+                    .get_file(&format!("{prefix}{stem}/{name}"))
+                    .filter(|b| !b.is_empty())
+                {
+                    if !combined.is_empty() {
+                        combined.extend_from_slice(b"\n;\n");
+                    }
+                    combined.extend_from_slice(bytes);
+                }
+            }
+            if !combined.is_empty() {
+                return Some(combined);
+            }
+        }
+        if let Some(stem) = rest
+            .strip_suffix("/pageframe.js")
+            .or_else(|| rest.strip_suffix("/page-frame.js"))
+        {
+            let mut combined = Vec::new();
+            let mut push_piece = |bytes: &[u8]| {
+                if !bytes.is_empty() {
+                    if !combined.is_empty() {
+                        combined.extend_from_slice(b"\n;\n");
+                    }
+                    combined.extend_from_slice(bytes);
+                }
+            };
+            if let Some(bytes) = pkg.get_file(&format!("{prefix}{stem}/app-wxss.js")) {
+                push_piece(bytes);
+            }
+            if let Some(html_bytes) = pkg.get_file(&format!("{prefix}{stem}/page-frame.html")) {
+                if let Ok(html) = std::str::from_utf8(html_bytes) {
+                    let inline = extract_html_scripts(html);
+                    if !inline.is_empty() {
+                        push_piece(inline.as_bytes());
+                    }
+                }
+            }
+            for name in ["common.app.js", "webview.app.js"] {
+                if let Some(bytes) = pkg.get_file(&format!("{prefix}{stem}/{name}")) {
+                    push_piece(bytes);
+                }
+            }
+            if !combined.is_empty() {
+                return Some(combined);
+            }
+        }
         None
     };
 
+    if let Some(idx) = norm.find("/__extended__/") {
+        let rest = &norm[idx + "/__extended__/".len()..];
+        if let Some(bytes) = lookup_with_frame_alias("/__extended__/", rest)
+            .or_else(|| lookup_with_frame_alias("/__plugins__/", rest))
+            .or_else(|| lookup_with_frame_alias("/__plugin__/", rest))
+        {
+            return Some(bytes);
+        }
+    }
     if let Some(idx) = norm.find("/__plugins__/") {
         let rest = &norm[idx + "/__plugins__/".len()..];
         if let Some(bytes) = lookup_with_frame_alias("/__plugins__/", rest)
             .or_else(|| lookup_with_frame_alias("/__plugin__/", rest))
+            .or_else(|| lookup_with_frame_alias("/__extended__/", rest))
         {
             return Some(bytes);
         }
@@ -1558,6 +1698,7 @@ fn resolve_plugin_fallback(pkg: &MiniProgramPackage, norm: &str) -> Option<Vec<u
         let rest = &norm[idx + "/__plugin__/".len()..];
         if let Some(bytes) = lookup_with_frame_alias("/__plugin__/", rest)
             .or_else(|| lookup_with_frame_alias("/__plugins__/", rest))
+            .or_else(|| lookup_with_frame_alias("/__extended__/", rest))
         {
             return Some(bytes);
         }
@@ -1793,6 +1934,10 @@ mod tests {
             "/__plugins__/wxdef/index.js".to_string(),
             b"/*p2*/".to_vec(),
         );
+        files.insert(
+            "/__plugins__/wxplug/app-service.js".to_string(),
+            b"/*plugin-svc*/".to_vec(),
+        );
 
         let pkg = MiniProgramPackage {
             app_id: "wxtest".to_string(),
@@ -1811,6 +1956,10 @@ mod tests {
         };
         assert!(host.read_asset("/__plugins__/wxabc/index.js").is_some());
         assert!(host.read_asset("/__plugin__/wxdef/index.js").is_some());
+        let (_, plug_svc) = host
+            .read_asset("/pages/common/__plugins__/wxplug/appservice.js")
+            .expect("plugin appservice.js should resolve via app-service.js alias");
+        assert_eq!(plug_svc, b"/*plugin-svc*/");
 
         let (_, html_bytes) = host
             .read_asset("/__dual__/web.html")

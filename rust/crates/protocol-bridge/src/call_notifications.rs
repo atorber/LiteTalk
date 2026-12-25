@@ -15,7 +15,10 @@ use wechat_ext_compat::call_system_message::{
     decode_system_control, DecodedCallControl, NotificationFamily,
 };
 use wechat_protocol::{
-    calls::incoming::{ConferenceJoinContext, InviteNotification, NotificationPayload},
+    calls::{
+        incoming::{ConferenceJoinContext, InviteNotification, NotificationPayload},
+        legacy::{decode_legacy_invite, LegacyVoiceInvite, VOIP_INVITE_MESSAGE_TYPE},
+    },
     wire::{decode_add_message, SyncBatch},
 };
 
@@ -31,6 +34,31 @@ pub(crate) fn unix_seconds() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
+#[derive(Clone)]
+pub(crate) enum IncomingOffer {
+    ILink(Arc<InviteNotification>),
+    Legacy {
+        invite: Arc<LegacyVoiceInvite>,
+        caller: String,
+    },
+}
+
+impl IncomingOffer {
+    pub(crate) fn caller_username(&self) -> Option<&str> {
+        match self {
+            Self::ILink(invite) => invite.caller_username.as_deref(),
+            Self::Legacy { caller, .. } => Some(caller.as_str()),
+        }
+    }
+
+    pub(crate) fn room_type(&self) -> Option<u32> {
+        match self {
+            Self::ILink(invite) => invite.room_type,
+            Self::Legacy { .. } => Some(2),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Event {
@@ -39,7 +67,7 @@ pub(crate) struct Event {
     #[serde(flatten)]
     effect: Effect,
     #[serde(skip)]
-    invite: Option<InviteNotification>,
+    offer: Option<IncomingOffer>,
     #[serde(skip)]
     conference: Option<ConferenceJoinContext>,
     #[serde(skip)]
@@ -218,6 +246,79 @@ pub(crate) fn events_with_diagnostics(
             continue;
         };
         let is_group = group_identity(&message.from);
+        if message.message_type == VOIP_INVITE_MESSAGE_TYPE {
+            if message.outgoing
+                || message.to != account
+                || message.from == account
+                || is_group
+                || !identity(&message.from)
+            {
+                continue;
+            }
+            let legacy = match decode_legacy_invite(&message) {
+                Ok(Some(legacy)) => legacy,
+                Ok(None) => continue,
+                Err(_) => {
+                    dropped.push(("legacy_voip", "decode_failed"));
+                    continue;
+                }
+            };
+            let created = u64::from(message.created_at);
+            if created < started_at
+                || created > now.saturating_add(5)
+                || created + DIRECT_FRESH_SECONDS <= now
+            {
+                dropped.push(("legacy_voip", "stale_invitation"));
+                continue;
+            }
+            if legacy.room_id == 0 || legacy.room_key == 0 {
+                dropped.push(("legacy_voip", "invalid_direct_invite"));
+                continue;
+            }
+            if !legacy.is_voice() {
+                dropped.push(("legacy_voip", "unsupported_legacy_video"));
+                continue;
+            }
+            let mut scope = correlation_scope(
+                b"XiaoeMei/legacy-voip-notice/v1",
+                account,
+                &message.from,
+                u64::from(legacy.room_id),
+                legacy.room_key,
+            );
+            scope.update(nonce);
+            let id = format!("{:x}", scope.finalize());
+            if out.len() == MAX_EVENTS {
+                dropped.push(("legacy_voip", "capacity_exceeded"));
+                return (Vec::new(), dropped);
+            }
+            let (effect, offer) = if legacy.is_live_invite() {
+                let caller = message.from.clone();
+                (
+                    Effect::Voice {
+                        caller: caller.clone(),
+                    },
+                    Some(IncomingOffer::Legacy {
+                        invite: Arc::new(legacy),
+                        caller,
+                    }),
+                )
+            } else {
+                (Effect::Cancelled, None)
+            };
+            out.push(Event {
+                id,
+                expires_at: now + DIRECT_RING_SECONDS,
+                effect,
+                offer,
+                conference: None,
+                conference_cancel: None,
+                can_decline: false,
+                can_answer: false,
+                can_join: false,
+            });
+            continue;
+        }
         if message.outgoing
             || message.to != account
             || message.from == account
@@ -282,7 +383,7 @@ pub(crate) fn events_with_diagnostics(
                 id: format!("{:x}", scope.finalize()),
                 expires_at: fresh_until,
                 effect,
-                invite: None,
+                offer: None,
                 conference,
                 conference_cancel,
                 can_decline: false,
@@ -376,7 +477,7 @@ pub(crate) fn events_with_diagnostics(
             id,
             expires_at: now + DIRECT_RING_SECONDS,
             effect,
-            invite: retained,
+            offer: retained.map(|invite| IncomingOffer::ILink(Arc::new(invite))),
             conference: None,
             conference_cancel: None,
             can_decline: false,
@@ -400,7 +501,7 @@ fn correlation_scope(domain: &[u8], account: &str, source: &str, room: u64, key:
 }
 
 pub(crate) struct DeclineOffer {
-    pub invite: Arc<InviteNotification>,
+    pub offer: IncomingOffer,
     pub prepared: bool,
     pub deadline: Instant,
     pub current: Arc<AtomicBool>,
@@ -442,7 +543,7 @@ fn withdraw<T>(entries: &mut HashMap<String, Entry<T>>, id: &str, deadline: Inst
 #[derive(Default)]
 pub(crate) struct Offers {
     generation: u64,
-    entries: HashMap<String, Entry<Arc<InviteNotification>>>,
+    entries: HashMap<String, Entry<IncomingOffer>>,
     conferences: HashMap<String, Entry<ConferenceJoinContext>>,
     cancelled_conference_rooms: HashMap<(u64, u64), Instant>,
     dropped_counts: std::collections::BTreeMap<String, u64>,
@@ -555,8 +656,8 @@ impl Offers {
                 event.can_answer = event.expires_at > now
                     && entry.current.load(Ordering::Acquire)
                     && entry.offer.as_ref().is_some_and(|offer| {
-                        offer.caller_username.as_deref() == Some(caller.as_str())
-                            && offer.room_type == Some(room_type)
+                        offer.caller_username() == Some(caller.as_str())
+                            && offer.room_type() == Some(room_type)
                     });
                 event.can_decline = event.can_answer;
                 continue;
@@ -564,18 +665,20 @@ impl Offers {
             if self.entries.len() >= MAX_OFFERS {
                 continue;
             }
-            let Some(offer) = event
-                .invite
-                .take()
-                .filter(|invite| eligible(invite, caller))
-            else {
+            let Some(offer) = event.offer.take().filter(|offer| match offer {
+                IncomingOffer::ILink(invite) => eligible(invite, caller),
+                IncomingOffer::Legacy {
+                    invite,
+                    caller: offer_caller,
+                } => invite.is_voice() && invite.is_live_invite() && offer_caller == caller,
+            }) else {
                 continue;
             };
             self.entries.insert(
                 event.id.clone(),
                 Entry {
                     deadline,
-                    offer: Some(Arc::new(offer)),
+                    offer: Some(offer),
                     current: Arc::new(AtomicBool::new(true)),
                     prepared: false,
                 },
@@ -599,8 +702,8 @@ impl Offers {
             if entry.prepared || entry.deadline <= at || !entry.current.load(Ordering::Acquire) {
                 continue;
             }
-            let Some(invite) = &entry.offer else { continue };
-            let Some(caller) = invite.caller_username.clone() else {
+            let Some(offer) = &entry.offer else { continue };
+            let Some(caller) = offer.caller_username().map(str::to_owned) else {
                 continue;
             };
             entry.prepared = true;
@@ -608,7 +711,7 @@ impl Offers {
                 event.id.clone(),
                 caller,
                 DeclineOffer {
-                    invite: Arc::clone(invite),
+                    offer: offer.clone(),
                     deadline: entry.deadline,
                     current: entry.current.clone(),
                     prepared: true,
@@ -676,16 +779,16 @@ impl Offers {
             return None;
         }
         let entry = self.entries.get_mut(id)?;
-        let invite = entry.offer.as_ref()?;
+        let offer = entry.offer.as_ref()?;
         if entry.deadline <= now
             || !entry.current.load(Ordering::Acquire)
-            || invite.caller_username.as_deref() != Some(caller)
-            || invite.room_type != Some(room_type)
+            || offer.caller_username() != Some(caller)
+            || offer.room_type() != Some(room_type)
         {
             return None;
         }
         Some(DeclineOffer {
-            invite: entry.offer.take()?,
+            offer: entry.offer.take()?,
             prepared: entry.prepared,
             deadline: entry.deadline,
             current: entry.current.clone(),
@@ -1045,7 +1148,7 @@ mod tests {
         assert!(offers.claim(1, &id, "peer", at).is_none());
         assert!(offers.claim_kind(1, &id, "wrong", 1, at).is_none());
         let offer = offers.claim_kind(1, &id, "peer", 1, at).unwrap();
-        assert_eq!(offer.invite.room_type, Some(1));
+        assert_eq!(offer.offer.room_type(), Some(1));
         assert!(
             offers.claim_kind(1, &id, "peer", 1, at).is_none(),
             "Answer and Reject share one claim"
@@ -1296,5 +1399,87 @@ mod tests {
         let snapshot = offers.dropped_snapshot();
         assert_eq!(snapshot.get("ilinkvoip:stale_invitation"), Some(&1));
         assert_eq!(snapshot.get("voipmt:decode_failed"), Some(&1));
+    }
+
+    #[test]
+    fn legacy_voip_type_50_voice_invite_admits_claims_and_cancels() {
+        let make_xml = |room_id: u32, room_key: u64, status: u32, invite_type: u32| {
+            format!(
+                "<voipinvitemsg><roomid>{room_id}</roomid><key>{room_key}</key><status>{status}</status><invitetype>{invite_type}</invitetype></voipinvitemsg>"
+            )
+        };
+        let make_cmd = |from: &str, created: u64, xml: &str| {
+            let str_field = |number, content: &str| {
+                p::bytes(
+                    number,
+                    &p::message(&[p::bytes(1, content.as_bytes())]).unwrap(),
+                )
+            };
+            let payload = p::message(&[
+                p::uint(1, 1),
+                str_field(2, from),
+                str_field(3, "self"),
+                p::uint(4, VOIP_INVITE_MESSAGE_TYPE as u64),
+                str_field(5, xml),
+                p::uint(6, 0),
+                p::uint(7, 0),
+                p::bytes(8, &p::buffer(&[])),
+                p::uint(9, created),
+                p::uint(12, 77),
+            ])
+            .unwrap();
+            SyncCommand { id: 5, payload }
+        };
+
+        let at = Instant::now();
+        let mut offers = Offers::default();
+        let mut received = events(
+            &batch(vec![
+                make_cmd("peer", 100, &make_xml(42, 9999, 1, 1)),
+                make_cmd("peer", 100, "<voipmsg type=\"VoIPBubbleMsg\"><VoIPBubbleMsg><msg>hi</msg></VoIPBubbleMsg></voipmsg>"),
+            ]),
+            "self",
+            100,
+            101,
+            &[0; 32],
+        );
+        assert_eq!(received.len(), 1);
+        let id = received[0].id.clone();
+        assert_eq!(
+            received[0].effect,
+            Effect::Voice {
+                caller: "peer".to_owned()
+            }
+        );
+        offers.observe(1, 101, at, &mut received);
+        assert!(received[0].can_answer && received[0].can_decline);
+        assert!(offers.claim_kind(1, &id, "peer", 1, at).is_none());
+        let claimed = offers.claim_kind(1, &id, "peer", 2, at).unwrap();
+        assert_eq!(claimed.offer.room_type(), Some(2));
+        assert!(matches!(claimed.offer, IncomingOffer::Legacy { .. }));
+        assert!(offers.claim_kind(1, &id, "peer", 2, at).is_none());
+
+        let mut cancel = events(
+            &batch(vec![make_cmd("peer", 102, &make_xml(42, 9999, 2, 1))]),
+            "self",
+            100,
+            102,
+            &[0; 32],
+        );
+        assert_eq!(cancel.len(), 1);
+        assert_eq!(cancel[0].effect, Effect::Cancelled);
+        assert_eq!(cancel[0].id, id);
+        offers.observe(1, 102, at, &mut cancel);
+        assert!(!claimed.current.load(Ordering::Acquire));
+
+        let (video_ev, drops) = events_with_diagnostics(
+            &batch(vec![make_cmd("peer", 102, &make_xml(43, 8888, 1, 0))]),
+            "self",
+            100,
+            102,
+            &[0; 32],
+        );
+        assert!(video_ev.is_empty());
+        assert_eq!(drops, vec![("legacy_voip", "unsupported_legacy_video")]);
     }
 }

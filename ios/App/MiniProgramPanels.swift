@@ -128,7 +128,7 @@ struct MiniProgramLaunchSheet: View {
 }
 
 @MainActor
-private struct HostOfficialAccountSheet: View {
+struct HostOfficialAccountSheet: View {
     let username: String
     let workspace: NativeWorkspace?
     @Environment(\.dismiss) private var dismiss
@@ -152,18 +152,56 @@ private struct HostOfficialAccountSheet: View {
 
 @MainActor
 enum TopSheetPresenter {
-    static func present<V: View>(_ view: V) {
+    @discardableResult
+    static func present<V: View>(
+        _ view: V,
+        onFailure: (@MainActor () -> Void)? = nil
+    ) -> Bool {
         guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene })
                 .first(where: { $0.activationState == .foregroundActive })
                 ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
               let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController
-                ?? scene.windows.first?.rootViewController else { return }
+                ?? scene.windows.first?.rootViewController else {
+            onFailure?()
+            return false
+        }
         var top = root
         while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
         let host = UIHostingController(rootView: view)
         host.modalPresentationStyle = .pageSheet
-        top.present(host, animated: true)
+
+        let performPresent: @MainActor (UIViewController) -> Bool = { presenter in
+            guard (presenter.viewIfLoaded?.window != nil || presenter === root),
+                  presenter.presentedViewController == nil else {
+                onFailure?()
+                return false
+            }
+            presenter.present(host, animated: true)
+            if host.presentingViewController == nil {
+                onFailure?()
+                return false
+            }
+            return true
+        }
+
+        if let dismissing = top.presentedViewController, dismissing.isBeingDismissed {
+            if let coordinator = dismissing.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { _ in
+                    Task { @MainActor in
+                        var refreshedTop = root
+                        while let next = refreshedTop.presentedViewController, !next.isBeingDismissed {
+                            refreshedTop = next
+                        }
+                        _ = performPresent(refreshedTop)
+                    }
+                }
+                return true
+            }
+            onFailure?()
+            return false
+        }
+        return performPresent(top)
     }
 }
 
@@ -549,9 +587,14 @@ struct MiniProgramDirectoryPanel: View {
     @State private var usernameInput = ""
     @State private var pagePathInput = ""
     @State private var activeLaunch: MiniProgramLaunchInfo?
-    private var starredStore = MiniProgramDesktopStarredStore.shared
+    private let starredStore = MiniProgramDesktopStarredStore.shared
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+
+    init(workspace: NativeWorkspace? = nil, focusSearchOnAppear: Bool = false) {
+        self.workspace = workspace
+        self.focusSearchOnAppear = focusSearchOnAppear
+    }
 
     private var adaptiveGroupBg: Color {
         #if canImport(UIKit)
@@ -984,7 +1027,6 @@ struct MiniProgramDirectoryPanel: View {
         .background(adaptiveCardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    @ViewBuilder
     private func refreshResumeHint() {
         resumeHint = workspace.flatMap { MiniProgramResumeHint.pending(account: $0.account) }
     }

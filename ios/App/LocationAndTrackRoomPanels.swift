@@ -222,6 +222,9 @@ struct LocationPickerSheet: View {
                 locationHelper.requestLocation()
                 await searchPOIs()
             }
+            .onDisappear {
+                locationHelper.stopUpdating()
+            }
         }
     }
 

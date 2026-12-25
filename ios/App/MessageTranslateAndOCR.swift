@@ -344,33 +344,86 @@ final class MessageTranslationStore {
         return await runRecognition(recognizer: recognizer, url: fileURL, onDevice: false)
     }
 
+    private final class RecognitionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var continuation: CheckedContinuation<String?, Never>?
+        private var task: SFSpeechRecognitionTask?
+        private var timeout: Task<Void, Never>?
+
+        func bind(
+            continuation: CheckedContinuation<String?, Never>,
+            task: SFSpeechRecognitionTask?,
+            timeout: Task<Void, Never>?
+        ) {
+            var shouldCancelImmediately = false
+            lock.lock()
+            if resumed {
+                shouldCancelImmediately = true
+            } else {
+                self.continuation = continuation
+                self.task = task
+                self.timeout = timeout
+            }
+            lock.unlock()
+            if shouldCancelImmediately {
+                timeout?.cancel()
+                task?.cancel()
+                continuation.resume(returning: nil)
+            }
+        }
+
+        func finish(_ value: String?, cancelRecognition: Bool = false) {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let cont = continuation
+            let activeTask = task
+            let activeTimeout = timeout
+            continuation = nil
+            task = nil
+            timeout = nil
+            lock.unlock()
+
+            activeTimeout?.cancel()
+            if cancelRecognition {
+                activeTask?.cancel()
+            }
+            cont?.resume(returning: value)
+        }
+    }
+
     private func runRecognition(recognizer: SFSpeechRecognizer, url: URL, onDevice: Bool) async -> String? {
-        await withCheckedContinuation { cont in
-            let req = SFSpeechURLRecognitionRequest(url: url)
-            req.shouldReportPartialResults = false
-            req.requiresOnDeviceRecognition = onDevice
-            var resumed = false
-            var task: SFSpeechRecognitionTask?
-            let timeout = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(12))
-                if !resumed {
-                    resumed = true
-                    task?.cancel()
+        guard !Task.isCancelled else { return nil }
+        let gate = RecognitionGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
                     cont.resume(returning: nil)
+                    return
                 }
-            }
-            task = recognizer.recognitionTask(with: req) { result, error in
-                if resumed { return }
-                if let result, result.isFinal {
-                    resumed = true
-                    timeout.cancel()
-                    cont.resume(returning: result.bestTranscription.formattedString)
-                } else if error != nil {
-                    resumed = true
-                    timeout.cancel()
-                    cont.resume(returning: nil)
+                let req = SFSpeechURLRecognitionRequest(url: url)
+                req.shouldReportPartialResults = false
+                req.requiresOnDeviceRecognition = onDevice
+                let timeout = Task {
+                    try? await Task.sleep(for: .seconds(12))
+                    guard !Task.isCancelled else { return }
+                    gate.finish(nil, cancelRecognition: true)
                 }
+                let recognitionTask = recognizer.recognitionTask(with: req) { result, error in
+                    if let result, result.isFinal {
+                        gate.finish(result.bestTranscription.formattedString)
+                    } else if error != nil {
+                        gate.finish(nil)
+                    }
+                }
+                gate.bind(continuation: cont, task: recognitionTask, timeout: timeout)
             }
+        } onCancel: {
+            gate.finish(nil, cancelRecognition: true)
         }
     }
 }

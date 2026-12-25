@@ -281,8 +281,32 @@ final class MiniProgramBatteryMonitor {
     // Nested Mini Programs must not disable monitoring while a parent is alive.
     private static var clients = 0
     private static var original = false
-    private var observers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private var changed: ((Int?, Bool?) -> Void)?
+
+    private static func releaseClientSlot() {
+        guard clients > 0 else { return }
+        clients -= 1
+        if clients == 0 {
+            UIDevice.current.isBatteryMonitoringEnabled = original
+        }
+    }
+
+    deinit {
+        guard !observers.isEmpty else { return }
+        let activeObservers = observers
+        observers.removeAll()
+        activeObservers.forEach(NotificationCenter.default.removeObserver)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                Self.releaseClientSlot()
+            }
+        } else {
+            Task { @MainActor in
+                Self.releaseClientSlot()
+            }
+        }
+    }
 
     func start(_ changed: @escaping (Int?, Bool?) -> Void) {
         guard observers.isEmpty else { refresh(); return }
@@ -317,8 +341,7 @@ final class MiniProgramBatteryMonitor {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         changed = nil
-        Self.clients -= 1
-        if Self.clients == 0 { UIDevice.current.isBatteryMonitoringEnabled = Self.original }
+        Self.releaseClientSlot()
     }
 }
 #endif

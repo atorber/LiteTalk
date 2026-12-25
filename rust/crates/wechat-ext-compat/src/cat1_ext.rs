@@ -90,6 +90,8 @@ pub const CLEAR_ALL_HISTORY_RINGBACK_CGI: u16 = 11190;
 pub const CLEAR_ALL_HISTORY_RINGBACK_PATH: &str = "/cgi-bin/micromsg-bin/clearallhistoryringback";
 pub const GET_RINGBACK_DETAIL_CGI: u16 = 6296;
 pub const GET_RINGBACK_DETAIL_PATH: &str = "/cgi-bin/micromsg-bin/getringbackdetail";
+pub const GET_FRIEND_RINGBACK_CGI: u16 = 6619;
+pub const GET_FRIEND_RINGBACK_PATH: &str = "/cgi-bin/micromsg-bin/getfriendringback";
 
 // 6. ChatRoom Extra
 pub const GET_CHATROOM_DETAIL_CGI: u16 = 223;
@@ -1756,6 +1758,8 @@ pub struct RingBackItem {
     pub is_invalid: bool,
     #[serde(default)]
     pub finder_username: Option<String>,
+    #[serde(default)]
+    pub is_exclusive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1785,6 +1789,7 @@ pub struct RingBackActionInput<'a> {
     pub end_ts: u32,
     pub offset: u32,
     pub cli_min_seq: u64,
+    pub is_sender: bool,
 }
 
 fn decode_ringback_detail(bytes: &[u8], friend_username: Option<String>) -> Option<RingBackItem> {
@@ -1820,26 +1825,28 @@ fn decode_ringback_detail(bytes: &[u8], friend_username: Option<String>) -> Opti
             } else {
                 raw_duration.min(u64::from(u32::MAX)) as u32
             };
-            if !title.is_empty() || !sid.is_empty() {
-                return Some(RingBackItem {
-                    ring_id: if sid.is_empty() { title.clone() } else { sid },
-                    ring_type: if rtype == 0 { 1 } else { rtype },
-                    title,
-                    author,
-                    cover_url: opt_str(&mf, 4).ok().flatten().filter(|s| !s.is_empty()),
-                    audio_url: opt_str(&mf, 5).ok().flatten().filter(|s| !s.is_empty()),
-                    duration_ms,
-                    setting_count: opt_u64(&mf, 9).ok().flatten().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
-                    friend_username,
-                    finder_nonce_id: None,
-                    start_ts: 0,
-                    end_ts: 0,
-                    update_time: 0,
-                    seq: 0,
-                    is_invalid,
-                    finder_username: None,
-                });
-            }
+                if !title.is_empty() || !sid.is_empty() {
+                    let is_exclusive = friend_username.is_some();
+                    return Some(RingBackItem {
+                        ring_id: if sid.is_empty() { title.clone() } else { sid },
+                        ring_type: if rtype == 0 { 1 } else { rtype },
+                        title,
+                        author,
+                        cover_url: opt_str(&mf, 4).ok().flatten().filter(|s| !s.is_empty()),
+                        audio_url: opt_str(&mf, 5).ok().flatten().filter(|s| !s.is_empty()),
+                        duration_ms,
+                        setting_count: opt_u64(&mf, 9).ok().flatten().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+                        friend_username,
+                        finder_nonce_id: None,
+                        start_ts: 0,
+                        end_ts: 0,
+                        update_time: 0,
+                        seq: 0,
+                        is_invalid,
+                        finder_username: None,
+                        is_exclusive,
+                    });
+                }
         }
     }
     if let Ok(Some(fb)) = p::optional_data(&df, 3) {
@@ -1882,6 +1889,7 @@ fn decode_ringback_detail(bytes: &[u8], friend_username: Option<String>) -> Opti
                 .filter(|s| !s.is_empty())
                 .or(bgm_singer)
                 .unwrap_or_default();
+            let is_exclusive = friend_username.is_some();
             return Some(RingBackItem {
                 ring_id: fid,
                 ring_type: 2,
@@ -1899,6 +1907,7 @@ fn decode_ringback_detail(bytes: &[u8], friend_username: Option<String>) -> Opti
                 seq: 0,
                 is_invalid,
                 finder_username: opt_str(&ff, 8).ok().flatten().filter(|s| !s.is_empty()),
+                is_exclusive,
             });
         }
     }
@@ -2064,6 +2073,7 @@ fn decode_all_friend_ringback_resp(f: &[p::Field]) -> Result<RingBackReply> {
                 it.start_ts = start_ts;
                 it.end_ts = end_ts;
                 it.seq = seq;
+                it.is_exclusive = true;
                 items.push(it);
             }
         }
@@ -2112,6 +2122,58 @@ fn decode_history_ringback_resp(f: &[p::Field]) -> RingBackReply {
         has_more,
         next_offset: 0,
         next_seq,
+        decode_key: None,
+    }
+}
+
+fn decode_friend_ringback_entry(
+    info_bytes: &[u8],
+    friend_username: Option<String>,
+    is_exclusive: bool,
+) -> Option<RingBackItem> {
+    let inf = p::decode(info_bytes).ok()?;
+    let (start_ts, end_ts) = p::optional_data(&inf, 1)
+        .ok()
+        .flatten()
+        .and_then(|rb| p::decode(rb).ok())
+        .map(|rf| {
+            (
+                opt_u32(&rf, 2).ok().flatten().unwrap_or(0),
+                opt_u32(&rf, 3).ok().flatten().unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+    let mut item = p::optional_data(&inf, 2)
+        .ok()
+        .flatten()
+        .and_then(|db| decode_ringback_detail(db, friend_username))?;
+    if item.is_invalid {
+        return None;
+    }
+    item.start_ts = start_ts;
+    item.end_ts = end_ts;
+    item.is_exclusive = is_exclusive;
+    Some(item)
+}
+
+fn decode_friend_ringback_resp(f: &[p::Field], peer_username: &str) -> RingBackReply {
+    let mut items = Vec::new();
+    if let Ok(Some(fb)) = p::optional_data(f, 2) {
+        if let Some(it) = decode_friend_ringback_entry(fb, Some(peer_username.to_owned()), true) {
+            items.push(it);
+        }
+    }
+    if let Ok(Some(gb)) = p::optional_data(f, 3) {
+        if let Some(it) = decode_friend_ringback_entry(gb, None, false) {
+            items.push(it);
+        }
+    }
+    RingBackReply {
+        items,
+        set_ok: None,
+        has_more: false,
+        next_offset: 0,
+        next_seq: 0,
         decode_key: None,
     }
 }
@@ -2200,6 +2262,22 @@ pub async fn ringback_action_guarded<F: Fn() -> Result<()>>(
             )
             .await?;
             decode_all_friend_ringback_resp(&f)
+        }
+        "friend" | "get_friend" => {
+            ensure!(!uname.is_empty(), "missing_username");
+            let uname_req = uname.clone();
+            let is_sender_val: u64 = if input.is_sender { 1 } else { 0 };
+            let f = call_cat1_cgi(
+                rpc,
+                GET_FRIEND_RINGBACK_CGI,
+                GET_FRIEND_RINGBACK_PATH,
+                true,
+                Some(1),
+                move |_, _| Ok(vec![p::bytes(2, uname_req.as_bytes()), p::uint(3, is_sender_val)]),
+                before_submit,
+            )
+            .await?;
+            Ok(decode_friend_ringback_resp(&f, &uname))
         }
         "history" => {
             let f = call_cat1_cgi(
@@ -2352,6 +2430,7 @@ pub async fn ringback_action_guarded<F: Fn() -> Result<()>>(
                 seq: 0,
                 is_invalid: false,
                 finder_username: Some(feed.username.clone()).filter(|s| !s.is_empty()),
+                is_exclusive: false,
             };
             Ok(RingBackReply {
                 items: vec![item],
@@ -6121,6 +6200,30 @@ mod tests {
         assert_eq!(opt_u32(&sf, 1).unwrap(), Some(1));
         let mb = p::decode(opt_bytes(&sf, 2).unwrap().unwrap()).unwrap();
         assert_eq!(opt_u32(&mb, 1).unwrap(), Some(77));
+
+        // GetFriendRingBackResponse: tag 2 = friendRingBackInfo (exclusive), tag 3 = globalRingBackInfo
+        let rb_ex = p::message(&[p::uint(1, 1), p::uint(2, 10), p::uint(3, 40)]).unwrap();
+        let ex_info = p::message(&[p::bytes(1, &rb_ex), p::bytes(2, &f_rdetail)]).unwrap();
+        let rb_gl = p::message(&[p::uint(1, 1), p::uint(2, 2), p::uint(3, 25)]).unwrap();
+        let gl_info = p::message(&[p::bytes(1, &rb_gl), p::bytes(2, &m_rdetail)]).unwrap();
+        let gfr_resp = p::decode(&p::message(&[p::bytes(2, &ex_info), p::bytes(3, &gl_info)]).unwrap()).unwrap();
+        let gfr_reply = decode_friend_ringback_resp(&gfr_resp, "wxid_peer_99");
+        assert_eq!(gfr_reply.items.len(), 2);
+        assert!(gfr_reply.items[0].is_exclusive);
+        assert_eq!(gfr_reply.items[0].friend_username.as_deref(), Some("wxid_peer_99"));
+        assert_eq!(gfr_reply.items[0].start_ts, 10);
+        assert_eq!(gfr_reply.items[0].end_ts, 40);
+        assert!(!gfr_reply.items[1].is_exclusive);
+        assert_eq!(gfr_reply.items[1].friend_username, None);
+        assert_eq!(gfr_reply.items[1].ring_id, "77");
+
+        // isInvalid = 1 items are filtered out
+        let inv_detail = p::message(&[p::uint(1, 1), p::bytes(2, &mdetail), p::uint(5, 1)]).unwrap();
+        let inv_info = p::message(&[p::bytes(1, &rb_ex), p::bytes(2, &inv_detail)]).unwrap();
+        let inv_resp = p::decode(&p::message(&[p::bytes(2, &inv_info), p::bytes(3, &gl_info)]).unwrap()).unwrap();
+        let inv_reply = decode_friend_ringback_resp(&inv_resp, "wxid_peer_99");
+        assert_eq!(inv_reply.items.len(), 1);
+        assert!(!inv_reply.items[0].is_exclusive);
     }
 
     #[test]

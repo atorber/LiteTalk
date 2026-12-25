@@ -640,7 +640,7 @@ impl NativeClientGuardedExt for NativeClient {
                 offset,
                 probe,
             };
-            let raw = self.send_sticker_chunk_with_quote_raw(&chunk, quote).await?;
+            let raw = self.send_sticker_chunk_with_quote_raw(&chunk, quote.clone()).await?;
             let ack = decode_sticker_send_acknowledgement(&raw, &chunk)?;
             if let Some(id) = ack.server_id {
                 last_server_id = id;

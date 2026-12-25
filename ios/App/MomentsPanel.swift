@@ -536,6 +536,10 @@ final class MomentsFeedStore {
     var ownCoverLocalImage: UIImage?
     var ownCoverLoadedLease: UUID?
     var stickyFeedIds: Set<String> = []
+    var feedReadThrough: UInt32 = 0
+    var latestFriendPostTime: UInt32 = 0
+    var latestFriendAuthor: String? = nil
+    var hasUnreadFriendFeed: Bool { latestFriendPostTime > feedReadThrough }
     var collapseMarketingMoments: Bool = UserDefaults.standard.object(forKey: "xm.moments.collapseMarketingMoments") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(collapseMarketingMoments, forKey: "xm.moments.collapseMarketingMoments")
@@ -548,6 +552,40 @@ final class MomentsFeedStore {
 
     private static func stickyDefaultsKey(for account: String) -> String {
         "xm.moments.sticky.\(account)"
+    }
+
+    private static func feedReadThroughDefaultsKey(for account: String) -> String {
+        "xm.moments.feedReadThrough.\(account)"
+    }
+
+    func loadFeedReadThrough(for account: String) {
+        guard !account.isEmpty else {
+            feedReadThrough = 0
+            return
+        }
+        let raw = UserDefaults.standard.integer(forKey: Self.feedReadThroughDefaultsKey(for: account))
+        feedReadThrough = raw > 0 ? UInt32(clamping: raw) : 0
+    }
+
+    func noteFriendFeedPost(createdAt: UInt32, author: String) {
+        guard createdAt > 0, author != account else { return }
+        if createdAt > latestFriendPostTime {
+            latestFriendPostTime = createdAt
+            latestFriendAuthor = author
+        }
+    }
+
+    func markFeedRead(through: UInt32) {
+        guard through > feedReadThrough else { return }
+        feedReadThrough = through
+        if !account.isEmpty {
+            UserDefaults.standard.set(Int(through), forKey: Self.feedReadThroughDefaultsKey(for: account))
+        }
+    }
+
+    func reconcileRemoteFeedRead(through: UInt32?) {
+        guard let through, through > feedReadThrough else { return }
+        markFeedRead(through: through)
     }
 
     func loadStickyFeeds(for account: String) {
@@ -642,6 +680,9 @@ final class MomentsFeedStore {
         ownCoverLoadedLease = nil
         loadPersistedCovers(for: newAccount)
         loadStickyFeeds(for: newAccount)
+        loadFeedReadThrough(for: newAccount)
+        latestFriendPostTime = 0
+        latestFriendAuthor = nil
     }
 
     func retainingHistory(_ feed: MomentsSnapshot, removing: Set<String> = []) -> MomentsSnapshot {
@@ -658,13 +699,26 @@ final class MomentsFeedStore {
         }
         let posts = merged.values
             .filter { !($0.publisher == feed.account && ($0.remoteDeleted == true || $0.deleteAccepted == true)) }
-            .sorted { UInt64($0.id)! > UInt64($1.id)! }
+            .sorted(by: Self.isOrderedBefore)
         return .init(
             account: feed.account,
             posts: Array(posts.prefix(500)),
             canLoadMore: feed.canLoadMore,
             limited: feed.limited || posts.count > 500
         )
+    }
+
+    static func isOrderedBefore(_ lhs: MomentPost, _ rhs: MomentPost) -> Bool {
+        switch (UInt64(lhs.id), UInt64(rhs.id)) {
+        case let (l?, r?):
+            return l != r ? (l > r) : (lhs.id > rhs.id)
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        case (nil, nil):
+            return lhs.id > rhs.id
+        }
     }
 }
 
@@ -2397,7 +2451,7 @@ struct MomentsPanel: View {
                     cursor = record.sealed
                 }
             }
-            posts.sort { UInt64($0.id)! > UInt64($1.id)! }
+            posts.sort(by: MomentsFeedStore.isOrderedBefore)
             guard workspace.lease == request else { return }
             if !preserveDisplay || snapshot == nil {
                 snapshot = .init(account: account, posts: posts, canLoadMore: false, limited: posts.count == 500)
@@ -2513,7 +2567,12 @@ struct MomentsPanel: View {
                                     hasMore: feed.canLoadMore, count: retained.posts.count)
             snapshot = retained
             if !silent { notice = nil }
-            if mode == "refresh" { feedStore.lastSilentRefreshAt = .now }
+            if mode == "refresh" {
+                feedStore.lastSilentRefreshAt = .now
+                let maxFriendTime = retained.posts.filter { $0.publisher != owner }.map(\.createdAt).max() ?? 0
+                let nowSec = UInt32(max(0, Date().timeIntervalSince1970))
+                feedStore.markFeedRead(through: max(maxFriendTime, nowSec))
+            }
             let currentIDs = Set(retained.posts.map(\.id))
             let vanishedOwnIDs = previousOwnIDs.subtracting(currentIDs)
             if !vanishedOwnIDs.isEmpty, let store = workspace.inbox {
@@ -5189,6 +5248,54 @@ private struct MomentPostActionsMenuContent: View {
 }
 
 @MainActor
+@Observable
+private final class SnsBgmPreviewPlayer {
+    private(set) var playingMusicId: String?
+    @ObservationIgnored nonisolated(unsafe) private var player: AVPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var endObserver: NSObjectProtocol?
+
+    deinit {
+        player?.pause()
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func toggle(musicId: String, url: URL) {
+        if playingMusicId == musicId {
+            stop()
+            return
+        }
+        stop()
+        let playerItem = AVPlayerItem(url: url)
+        let avPlayer = AVPlayer(playerItem: playerItem)
+        player = avPlayer
+        playingMusicId = musicId
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playingMusicId == musicId else { return }
+                self.stop()
+            }
+        }
+        avPlayer.play()
+    }
+
+    func stop() {
+        player?.pause()
+        player = nil
+        playingMusicId = nil
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            endObserver = nil
+        }
+    }
+}
+
+@MainActor
 private struct MomentsAdvancedToolsSheet: View {
     let workspace: NativeWorkspace
     var onCoverUpdated: ((String?, String?) -> Void)? = nil
@@ -5216,9 +5323,7 @@ private struct MomentsAdvancedToolsSheet: View {
     @State private var bgmItems: [SnsBgmItemPayload] = []
     @State private var bgmTitles: [String] = []
     @State private var bgmLoading = false
-    @State private var bgmPlayer: AVPlayer?
-    @State private var playingMusicId: String?
-    @State private var bgmEndObserver: NSObjectProtocol?
+    @State private var bgmPreview = SnsBgmPreviewPlayer()
 
     @State private var objectFeedId = ""
     @State private var coverPhoto: PhotosPickerItem?
@@ -5425,7 +5530,7 @@ private struct MomentsAdvancedToolsSheet: View {
                         ProgressView(AppLanguage.text("正在搜索配乐…"))
                     } else if !bgmItems.isEmpty {
                         ForEach(bgmItems) { item in
-                            let isPlaying = playingMusicId == item.id
+                            let isPlaying = bgmPreview.playingMusicId == item.id
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.songName.isEmpty ? item.musicId : item.songName)
@@ -5441,7 +5546,7 @@ private struct MomentsAdvancedToolsSheet: View {
                                 Spacer()
                                 if let musicUrl = item.musicUrl, let audioURL = URL(string: musicUrl) {
                                     Button {
-                                        toggleBgmPreview(item: item, url: audioURL)
+                                        bgmPreview.toggle(musicId: item.id, url: audioURL)
                                     } label: {
                                         Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
                                             .font(.title3)
@@ -5489,7 +5594,7 @@ private struct MomentsAdvancedToolsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(AppLanguage.text("关闭")) {
-                        stopBgmPlayback()
+                        bgmPreview.stop()
                         dismiss()
                     }
                 }
@@ -5556,7 +5661,7 @@ private struct MomentsAdvancedToolsSheet: View {
                     }
                 }
             }
-            .onDisappear { stopBgmPlayback() }
+            .onDisappear { bgmPreview.stop() }
             .task { await loadTags() }
         }
     }
@@ -5683,7 +5788,7 @@ private struct MomentsAdvancedToolsSheet: View {
         guard !q.isEmpty, !bgmLoading else { return }
         bgmLoading = true
         defer { bgmLoading = false }
-        stopBgmPlayback()
+        bgmPreview.stop()
         switch await workspace.callMobileFeature("sns_extra_action", params: [
             "op": "bgm_search",
             "query": q,
@@ -5696,39 +5801,7 @@ private struct MomentsAdvancedToolsSheet: View {
         }
     }
 
-    private func toggleBgmPreview(item: SnsBgmItemPayload, url: URL) {
-        if playingMusicId == item.id {
-            stopBgmPlayback()
-            return
-        }
-        stopBgmPlayback()
-        let playerItem = AVPlayerItem(url: url)
-        let player = AVPlayer(playerItem: playerItem)
-        bgmPlayer = player
-        playingMusicId = item.id
-        bgmEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: playerItem,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                if playingMusicId == item.id {
-                    stopBgmPlayback()
-                }
-            }
-        }
-        player.play()
-    }
 
-    private func stopBgmPlayback() {
-        bgmPlayer?.pause()
-        bgmPlayer = nil
-        playingMusicId = nil
-        if let observer = bgmEndObserver {
-            NotificationCenter.default.removeObserver(observer)
-            bgmEndObserver = nil
-        }
-    }
 
     private func setObjectOp(_ opType: UInt32) {
         guard let fid = UInt64(objectFeedId) else { return }

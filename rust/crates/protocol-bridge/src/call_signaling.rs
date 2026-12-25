@@ -1,7 +1,7 @@
 //! Explicit iOS voice/video rejection through the shared direct callee engine.
 //! No caller-provided wire bytes, endpoint, task IDs, or account secrets.
 
-use crate::call_notifications::DeclineOffer;
+use crate::call_notifications::{DeclineOffer, IncomingOffer};
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use wechat_calls::session::{
     independent_video_parameters, independent_voice_parameters, CallRpcNotSubmitted, IncomingPhase,
@@ -21,6 +21,10 @@ use wechat_protocol::{
     calls::{
         app_session::AppAuthority,
         host_policy::{is_reject_request, CallHostRoute},
+        legacy::{
+            decode_voip_answer_response, encode_voip_answer_request, is_legacy_room_closed,
+            LegacyAnswerChoice, LegacyCallRoute,
+        },
         voice_offer::{VideoOfferOptions, VoiceOffer},
     },
     crypto, AccountLease, AccountState, NativeClient,
@@ -128,6 +132,64 @@ impl PersonalTransport for Host<'_> {
     }
 }
 
+type LegacyRpcPayload = (
+    LegacyCallRoute,
+    Vec<u8>,
+    Box<dyn FnOnce() -> Result<()> + Send + 'static>,
+);
+
+tokio::task_local! {
+    static PENDING_LEGACY_RPC: std::sync::Mutex<Option<LegacyRpcPayload>>;
+}
+
+async fn run_pending_legacy_rpc(
+    operation: &mut wechat_protocol::AsyncAccountRequest,
+) -> Result<Vec<u8>> {
+    let (route, request, before_submit) = PENDING_LEGACY_RPC
+        .with(|slot| slot.lock().ok().and_then(|mut guard| guard.take()))
+        .ok_or_else(|| anyhow::anyhow!("Missing pending legacy RPC payload"))?;
+    operation
+        .call_legacy_rpc(route, request, move || before_submit(), |_| Ok(()))
+        .await
+}
+
+pub(crate) fn call_legacy_rpc_sync<F>(
+    client: &NativeClient,
+    runtime: &tokio::runtime::Runtime,
+    lease: &AccountLease,
+    state: &mut AccountState,
+    route: LegacyCallRoute,
+    request: Vec<u8>,
+    before_submit: F,
+) -> Result<Vec<u8>>
+where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    let payload: LegacyRpcPayload = (route, request, Box::new(before_submit));
+    let reply = runtime.block_on(PENDING_LEGACY_RPC.scope(
+        std::sync::Mutex::new(Some(payload)),
+        client.request(run_pending_legacy_rpc),
+    ))?;
+    let latest = client.export_account_state()?;
+    ensure!(
+        latest.own_username == state.own_username
+            && latest.uin == state.uin
+            && lease.current(),
+        "iOS call account retired"
+    );
+    *state = latest;
+    Ok(reply)
+}
+
+fn unix_ms() -> Result<u64> {
+    Ok(u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| anyhow::anyhow!("Clock error"))?
+            .as_millis(),
+    )?)
+}
+
 fn run(
     host: &impl DeclineHost,
     state: &mut AccountState,
@@ -135,11 +197,14 @@ fn run(
     offer: DeclineOffer,
     caller: &str,
 ) -> DeclineOutcome {
+    let IncomingOffer::ILink(invite) = offer.offer else {
+        return DeclineOutcome::NotSubmitted;
+    };
     let mut action = || -> Result<DeclineOutcome> {
         if !host.current() {
             return Ok(DeclineOutcome::NotSubmitted);
         }
-        let video = match offer.invite.room_type {
+        let video = match invite.room_type {
             Some(1) => true,
             Some(2) => false,
             _ => return Ok(DeclineOutcome::NotSubmitted),
@@ -169,7 +234,7 @@ fn run(
             base + 1,
             crypto::random::<32>()?,
             parameters,
-            &offer.invite,
+            &invite,
             caller,
         )?;
         incoming.ringing_ack(
@@ -231,6 +296,50 @@ pub(crate) fn decline(
     };
     if state.own_username != expected || generation == 0 {
         return DeclineOutcome::NotSubmitted;
+    }
+    if let IncomingOffer::Legacy { invite, .. } = &offer.offer {
+        if !permit.current() {
+            return DeclineOutcome::NotSubmitted;
+        }
+        let Ok(timestamp_ms) = unix_ms() else {
+            return DeclineOutcome::NotSubmitted;
+        };
+        let Ok(request) = encode_voip_answer_request(
+            &state,
+            invite.room_id,
+            invite.room_key,
+            LegacyAnswerChoice::Reject,
+            true,
+            &[],
+            &[],
+            timestamp_ms,
+        ) else {
+            return DeclineOutcome::NotSubmitted;
+        };
+        let reject_possible = Arc::new(AtomicBool::new(false));
+        let permit_guard = permit.clone();
+        let mutation = reject_possible.clone();
+        let result = call_legacy_rpc_sync(
+            client,
+            runtime,
+            &permit.lease,
+            &mut state,
+            LegacyCallRoute::VoipAnswer,
+            request,
+            move || {
+                if !permit_guard.current() {
+                    return Err(CallRpcNotSubmitted.into());
+                }
+                mutation.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        return match result.and_then(|raw| decode_voip_answer_response(&raw)) {
+            Ok(resp) if resp.ret == 0 => DeclineOutcome::Declined,
+            Ok(resp) if is_legacy_room_closed(resp.ret) => DeclineOutcome::Ended,
+            _ if reject_possible.load(Ordering::Acquire) => DeclineOutcome::Unconfirmed,
+            _ => DeclineOutcome::NotSubmitted,
+        };
     }
     if restored_phone
         && crate::call_voice::require_phone_call_policy(&state, CallHostRoute::AppAuth).is_err()
@@ -300,7 +409,7 @@ mod tests {
         .unwrap();
         DeclineOffer {
             prepared: false,
-            invite: Arc::new(invite),
+            offer: IncomingOffer::ILink(Arc::new(invite)),
             deadline: Instant::now() + Duration::from_secs(10),
             current: Arc::new(AtomicBool::new(true)),
         }

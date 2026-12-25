@@ -1501,6 +1501,60 @@ final class MiniProgramRunnerCoreTests: XCTestCase {
         XCTAssertTrue(formatted.contains("测试错误"))
         XCTAssertTrue(formatted.contains("[+10ms] [init] app_id=wxde8ac0a21135c07d"))
     }
+
+    func testServiceRuntimeDeallocatesJSVirtualMachineOnTeardown() async throws {
+        final class Canary: @unchecked Sendable {}
+        weak var weakRuntime: MiniProgramServiceRuntime?
+        weak var weakCanary: Canary?
+
+        do {
+            let canary = Canary()
+            weakCanary = canary
+            let runtime = MiniProgramServiceRuntime(
+                onInvoke: { _, _, _, _ in nil },
+                onPublishToView: { _, _, _ in },
+                readPackageTextSync: { path in
+                    if path == "/sub.js" { return "globalThis.__subLoaded = true;" }
+                    return nil
+                },
+                readLibTextSync: { _ in nil },
+                readPackageDataSync: { [canary] _ in
+                    _ = canary
+                    return nil
+                }
+            )
+            weakRuntime = runtime
+
+            let booted = await runtime.boot(
+                wxConfigJSON: #"{"appId":"wx_leak_test"}"#,
+                serviceLibJS: """
+                globalThis.WeixinJSBridge = {
+                  subscribeHandler: function() {},
+                  invokeCallbackHandler: function() {}
+                };
+                (function() {
+                  const bridge = globalThis.WeixinJSContext;
+                  delete globalThis.WeixinJSContext;
+                  const cid = bridge.alloc("appContext");
+                  const emptyId = bridge.allocEmpty("emptyContext");
+                  if (cid <= 1 || emptyId <= 1) { throw new Error("subContext alloc failed"); }
+                  if (bridge.evaluateScriptFile(cid, "/sub.js") !== 1) { throw new Error("eval failed"); }
+                  bridge.destroy(emptyId);
+                })();
+                """,
+                subContextLibJS: "globalThis.__subLibReady = true;"
+            )
+            XCTAssertTrue(booted)
+            runtime.teardown()
+        }
+
+        for _ in 0..<30 {
+            if weakRuntime == nil && weakCanary == nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(weakRuntime, "MiniProgramServiceRuntime should deallocate after teardown")
+        XCTAssertNil(weakCanary, "JSVirtualMachine and JSContext closures should fully deallocate without JSValue retain cycles")
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

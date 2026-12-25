@@ -376,7 +376,10 @@ final class MiniProgramPageCamera: NSObject, AVCapturePhotoCaptureDelegate,
         preview.clipsToBounds = true
         preview.isUserInteractionEnabled = false
         scroll.addSubview(preview)
-        guard visible, let zoom = await pipeline.start(options, delegate: self), visible else { return false }
+        guard visible, let zoom = await pipeline.start(options, delegate: self), visible else {
+            close()
+            return false
+        }
         let layer = AVCaptureVideoPreviewLayer(session: pipeline.session)
         layer.videoGravity = .resizeAspectFill
         layer.frame = preview.bounds
@@ -384,7 +387,10 @@ final class MiniProgramPageCamera: NSObject, AVCapturePhotoCaptureDelegate,
         self.layer = layer
         maximumZoom = zoom
         running = true
-        guard await update(options), visible else { return false }
+        guard await update(options), visible else {
+            close()
+            return false
+        }
         observation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
                 if let self, self.running, !self.visible { self.close() }

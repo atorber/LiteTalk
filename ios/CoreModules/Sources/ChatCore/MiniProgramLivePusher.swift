@@ -466,7 +466,10 @@ final class MiniProgramLivePusher {
                 notify: { [weak self] event in
                     Task { @MainActor in self?.process(event) }
                 })
-        else { return false }
+        else {
+            close()
+            return false
+        }
         pipeline = capture
         for name in [
             UIApplication.willResignActiveNotification, AVCaptureSession.wasInterruptedNotification,
@@ -483,7 +486,10 @@ final class MiniProgramLivePusher {
         scrollObserver = scroll.observe(\.bounds, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in if let self, !self.visible { self.interrupt(error: false) } }
         }
-        guard let zoom = await capture.open(options), visible else { return false }
+        guard let zoom = await capture.open(options), visible else {
+            close()
+            return false
+        }
         maxZoom = zoom
         guard publishing else { return true }
         return await withCheckedContinuation { reply in

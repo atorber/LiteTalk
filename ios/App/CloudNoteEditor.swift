@@ -201,6 +201,12 @@ struct CloudNoteSubmission: Identifiable {
 
     func prepare(operation: UUID) throws -> (Data, [FileHandle]) {
         var sources: [FileHandle] = []
+        var succeeded = false
+        defer {
+            if !succeeded {
+                for handle in sources { try? handle.close() }
+            }
+        }
         var plan: [String: Any]
         if let conflict {
             let day = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
@@ -224,6 +230,7 @@ struct CloudNoteSubmission: Identifiable {
             "operation": CloudFavoriteCommand.operationToken(operation), "plan": plan,
         ])
         guard data.count <= 1 << 20 else { throw NativeIssue.unavailable }
+        succeeded = true
         return (data, sources)
     }
 }
@@ -749,10 +756,19 @@ final class CloudNoteAudioController: NSObject, AVAudioPlayerDelegate {
     private(set) var recordingSeconds: TimeInterval = 0
     private(set) var playingBlockID: UUID?
 
-    private var recorder: AVAudioRecorder?
-    private var recordingURL: URL?
-    private var recordTimer: Timer?
-    private var player: AVAudioPlayer?
+    @ObservationIgnored nonisolated(unsafe) private var recorder: AVAudioRecorder?
+    @ObservationIgnored nonisolated(unsafe) private var recordingURL: URL?
+    @ObservationIgnored nonisolated(unsafe) private var recordTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var player: AVAudioPlayer?
+
+    deinit {
+        recordTimer?.invalidate()
+        recorder?.stop()
+        player?.stop()
+        if let url = recordingURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
 
     static func formatDuration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))

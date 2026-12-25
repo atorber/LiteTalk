@@ -364,14 +364,63 @@ extension NativeWorkspace {
         }
     }
 
-    func answerIncomingVoice(_ call: ForegroundCallNotices.Notice, admit: @escaping () -> Bool = { true }) {
+    func callPeerChat(for peerID: String?, fallbackName: String? = nil) -> Chat? {
+        guard let peerID = peerID?.trimmingCharacters(in: .whitespacesAndNewlines), !peerID.isEmpty else {
+            return nil
+        }
+        if let existing = inbox?.chats.first(where: { $0.id == peerID }) {
+            return existing
+        }
+        let resolvedTitle = fallbackName.flatMap { $0.isEmpty ? nil : $0 }
+            ?? inbox?.snapshot.directory?.contacts[peerID]?.displayName
+            ?? peerID
+        let isGroup = peerID.hasSuffix("@chatroom")
+        return Chat(
+            id: peerID,
+            title: resolvedTitle,
+            symbol: isGroup ? "person.2.fill" : "person.fill",
+            tint: 0,
+            group: isGroup
+        )
+    }
+
+    func updateCallProximityMonitoring() {
+        #if os(iOS)
+        let shouldEnable = if let call = voiceDisplay {
+            (!call.video || call.switchedToVoiceOnly) && !call.speakerEnabled && call.phase != .ending
+        } else {
+            false
+        }
+        if UIDevice.current.isProximityMonitoringEnabled != shouldEnable {
+            UIDevice.current.isProximityMonitoringEnabled = shouldEnable
+        }
+        #endif
+    }
+
+    func answerIncomingVoice(_ call: ForegroundCallNotices.Notice, preferVoiceOnly: Bool = false, admit: @escaping () -> Bool = { true }) {
         guard voiceAnswerConfigured, callMicAllowed, AVAudioApplication.shared.recordPermission == .granted,
               call == callNotices.active, call.canAnswer, call.deadline > .now,
               voiceDisplay == nil, decliningCall == nil, let owner = link else { return }
-        launchVoice(id: call.id, name: incomingCallName(call), outgoing: false, video: call.video, directPeer: call.caller, owner: owner) { [weak self] in
+        launchVoice(id: call.id, name: incomingCallName(call), outgoing: false, video: call.video,
+                    switchedToVoiceOnly: preferVoiceOnly, directPeer: call.caller, owner: owner) { [weak self] in
             guard let self, self.callNotices.active == call, call.deadline > .now, admit() else { return nil }
             return ["action":"answer_call", "caller":call.caller, "video":call.video]
         }
+    }
+
+    func switchCallToVoiceOnly(for id: String) {
+        guard let call = voiceDisplay, call.id == id, call.video, !call.switchedToVoiceOnly else { return }
+        turnOffCamera(notice: nil)
+        voiceDisplay?.switchedToVoiceOnly = true
+        voiceDisplay?.speakerEnabled = false
+        voiceAudio.setSpeakerEnabled(false)
+        if canToggleRemoteVideo(for: id) && !callRemoteVideoPaused {
+            toggleRemoteVideo(for: id)
+        } else {
+            callRemoteVideoPaused = true
+            clearCallVideoSurface()
+        }
+        updateCallProximityMonitoring()
     }
 
     func canJoinConference(_ invite: ForegroundCallNotices.Conference) -> Bool {
@@ -491,13 +540,14 @@ extension NativeWorkspace {
         }
     }
 
-    private func launchVoice(id: String, name: String, outgoing: Bool, video: Bool, directPeer: String? = nil, conferenceGroup: String? = nil,
+    private func launchVoice(id: String, name: String, outgoing: Bool, video: Bool, switchedToVoiceOnly: Bool = false,
+                             directPeer: String? = nil, conferenceGroup: String? = nil,
                              initialInvitees: Set<String> = [], owner: NativeLink,
                              prepare: @escaping @MainActor () -> [String: Any]?) {
         ensureCallKitObserver()
         let generation = receptionGeneration, request = lease
         guard receiving(owner, request, generation) else { return }
-        stopForegroundRinging()
+        stopForegroundRinging(deactivateSession: false)
         callCameraPosition = .front
         let cxUUID = callKitUUID(for: id)
         if outgoing {
@@ -505,24 +555,32 @@ extension NativeWorkspace {
                 uuid: cxUUID,
                 handle: directPeer ?? conferenceGroup ?? id,
                 displayName: name,
-                hasVideo: video
+                hasVideo: video && !switchedToVoiceOnly
             )
         } else if conferenceGroup == nil {
             LocalCallKitCoordinator.shared.requestAnswerCall(uuid: cxUUID)
         }
+        let defaultSpeaker = video && !switchedToVoiceOnly
         voiceDisplay = .init(id: id, name: name, outgoing: outgoing, video: video, directPeer: directPeer,
-                             conferenceGroup: conferenceGroup, speakerEnabled: video, invitedMembers: initialInvitees)
-        voiceAudio.setSpeakerEnabled(video)
+                             conferenceGroup: conferenceGroup, switchedToVoiceOnly: switchedToVoiceOnly,
+                             speakerEnabled: defaultSpeaker, invitedMembers: initialInvitees)
+        voiceAudio.setSpeakerEnabled(defaultSpeaker)
+        updateCallProximityMonitoring()
+        if outgoing {
+            startOutgoingRingback(callID: id, peer: directPeer, speakerEnabled: defaultSpeaker)
+        }
         callActionNotice = nil
         voiceTask = Task { @MainActor [weak self, owner] in
             guard let self else { return }
             defer {
                 if self.lease == request && self.receptionGeneration == generation && self.voiceDisplay?.id == id {
                     LocalCallKitCoordinator.shared.reportEnded(uuid: cxUUID)
+                    self.stopOutgoingRingback(deactivateSession: false)
                     self.voiceAudio.stop()
                     self.stopCallVideo()
                     self.voiceDisplay = nil
                     self.voiceTask = nil
+                    self.updateCallProximityMonitoring()
                     self.mediaCallStateChanged()
                     if self.backgroundPictureInPictureCallID == id && !self.appInForeground {
                         self.retire(as: .idle)
@@ -611,13 +669,41 @@ extension NativeWorkspace {
                 LocalCallKitCoordinator.shared.reportEnded(uuid: callKitUUID(for: id))
                 recordCallPhase(reply.phase, id: id)
                 let group = voiceDisplay?.conference == true
-                let status = group && reply.phase == .noAnswer ? AppLanguage.text("没有成员加入，群通话已结束。") : reply.phase.title
+                let elapsedText: String? = voiceDisplay?.connectedAt.map { connectedAt in
+                    let secs = max(UInt32(Date().timeIntervalSince(connectedAt).rounded(.down)), 1)
+                    return "\(AppLanguage.text("通话时长")) \(CallHistorySummary.formatDuration(secs))"
+                }
                 if voiceDisplay?.pendingInvite != nil { inviteNotice = AppLanguage.text("最后一批邀请未确认。") }
-                let terminalText = reply.terminalReceipt?.title
-                let primary = reply.phase == .ended || reply.phase == .unconfirmed ? (terminalText ?? status) : status
-                let peerText = reply.peerOutcome?.title
-                callActionNotice = [peerText == primary ? nil : peerText, primary, terminalText == primary ? nil : terminalText,
-                    reply.diagnostic.map { "[\($0)]" }, reply.invitationSummary?.text, inviteNotice]
+
+                let primary: String = switch reply.phase {
+                case .noAnswer where group:
+                    AppLanguage.text("没有成员加入，群通话已结束。")
+                case .peerHungUp:
+                    elapsedText.map { "\(reply.phase.title) · \($0)" } ?? reply.phase.title
+                case .peerCancelled, .peerBusy, .peerDeclined, .noAnswer,
+                     .answeredElsewhere, .declinedElsewhere, .handledElsewhere, .declined:
+                    reply.phase.title
+                case .relayUnavailable:
+                    elapsedText.map { "\(reply.phase.title) · \($0)" } ?? reply.phase.title
+                case .ended:
+                    if voiceDisplay?.endRequested == true && voiceDisplay?.connectedAt == nil && voiceDisplay?.outgoing == true {
+                        AppLanguage.text("已取消")
+                    } else if let elapsedText {
+                        "\(AppLanguage.text("通话已结束")) · \(elapsedText)"
+                    } else if let peerText = reply.peerOutcome?.title {
+                        peerText
+                    } else {
+                        reply.terminalReceipt?.title ?? reply.phase.title
+                    }
+                case .unconfirmed:
+                    reply.terminalReceipt?.title ?? reply.phase.title
+                default:
+                    reply.phase.title
+                }
+                let diag = (reply.phase == .relayUnavailable || reply.phase == .notSubmitted || reply.phase == .unconfirmed)
+                    ? reply.diagnostic.map { "[\($0)]" }
+                    : nil
+                callActionNotice = [primary, diag, reply.invitationSummary?.text, inviteNotice]
                     .compactMap { $0 }.joined(separator: " ")
                 return
             }
@@ -634,20 +720,28 @@ extension NativeWorkspace {
                 }
                 do {
                     guard let port else { throw CallAudioIssue.unavailable }
+                    stopOutgoingRingback(deactivateSession: false)
+                    stopForegroundRinging(deactivateSession: false)
                     backgroundAudioKeepAlive.stop()
                     voiceAudio.setSpeakerEnabled(voiceDisplay?.speakerEnabled ?? false)
                     try voiceAudio.startDuplex(using: port)
-                    let unmuted = voiceAudio.mute(false)
-                    voiceDisplay?.muted = !unmuted
+                    let wantMuted = voiceDisplay?.preConnectMuted ?? false
+                    let applied = voiceAudio.mute(wantMuted)
+                    let finalMuted = applied ? wantMuted : true
+                    voiceDisplay?.muted = finalMuted
                     voiceDisplay?.phase = .ready
+                    if voiceDisplay?.connectedAt == nil {
+                        voiceDisplay?.connectedAt = Date()
+                    }
+                    updateCallProximityMonitoring()
                     LocalCallKitCoordinator.shared.reportConnected(uuid: callKitUUID(for: id))
-                    LocalCallKitCoordinator.shared.reportMuted(!unmuted, uuid: callKitUUID(for: id))
+                    LocalCallKitCoordinator.shared.reportMuted(finalMuted, uuid: callKitUUID(for: id))
                     if voiceDisplay?.video == true {
                         if let group = voiceDisplay?.conferenceGroup {
                             await startConferenceVideo(id: id, group: group, owner: owner, request: request, generation: generation)
                         } else {
                             await startCallVideo(id: id, owner: owner, request: request, generation: generation)
-                            if unmuted {
+                            if !finalMuted {
                                 cameraPort?.updateMic(true)
                             }
                         }
@@ -662,9 +756,11 @@ extension NativeWorkspace {
             } else if reply.phase == .connecting, phase == .ringing {
                 voiceDisplay?.phase = .connecting
             } else if reply.phase == .ending {
+                stopOutgoingRingback(deactivateSession: false)
                 voiceAudio.stop()
                 stopCallVideo()
                 voiceDisplay?.phase = .ending
+                updateCallProximityMonitoring()
             }
             do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
         }
@@ -708,9 +804,11 @@ extension NativeWorkspace {
     }
 
     private func markVoiceEnding() {
+        stopOutgoingRingback(deactivateSession: false)
         voiceAudio.stop()
         stopCallVideo()
         voiceDisplay?.phase = .ending
+        updateCallProximityMonitoring()
     }
 
     func pauseCallAudio(interruption: Bool) {
@@ -757,7 +855,14 @@ extension NativeWorkspace {
             if appInForeground && !voiceAudio.interrupted { scheduleAudioRecovery() }
             return
         }
-        guard let call = voiceDisplay, call.phase == .ready,
+        guard let call = voiceDisplay else { return }
+        if call.phase == .connecting || call.phase == .ringing {
+            let nextMuted = !call.preConnectMuted
+            voiceDisplay?.preConnectMuted = nextMuted
+            voiceDisplay?.muted = nextMuted
+            return
+        }
+        guard call.phase == .ready,
               voiceAudio.mute(!call.muted) else { return }
         let muted = !call.muted
         voiceDisplay?.muted = muted
@@ -773,10 +878,16 @@ extension NativeWorkspace {
 
     func toggleCallSpeaker(for peerID: String) {
         guard let call = voiceDisplay, call.id == peerID || call.directPeer == peerID,
-              call.phase == .ready, appInForeground else { return }
+              call.phase == .connecting || call.phase == .ringing || call.phase == .ready,
+              appInForeground else { return }
         let enabled = !call.speakerEnabled
         voiceDisplay?.speakerEnabled = enabled
-        voiceAudio.setSpeakerEnabled(enabled)
+        if call.phase == .ready {
+            voiceAudio.setSpeakerEnabled(enabled)
+        } else {
+            updateOutgoingRingbackRoute(speakerEnabled: enabled)
+        }
+        updateCallProximityMonitoring()
     }
 
     func callMemberName(_ member: CallRosterSnapshot.Member, for call: VoiceCallDisplay) -> String {
@@ -864,7 +975,9 @@ extension NativeWorkspace {
         guard cameraWanted, status == 3, callCamera == nil, let codec = port.cameraCodec else { return }
         let generation = port.cameraGeneration
         guard generation != 0 else { return }
-        let capture = CallCameraCapture(port: port, generation: generation, codec: codec, position: callCameraPosition,
+        let isDirect = voiceDisplay?.conference != true
+        let capture = CallCameraCapture(port: port, generation: generation, codec: codec,
+                                        position: callCameraPosition, hdDirect: isDirect,
                                         ready: { [weak self] supportsPictureInPicture, preview in
             Task { @MainActor in
                 guard let self, self.ownsCallMedia(owner, request, foreground, id),
@@ -929,6 +1042,14 @@ extension NativeWorkspace {
         callVideoReceiver = receiver
         cameraPort = port
         callCameraStatus = port.cameraCodec == nil ? .unavailable : .off
+        if voiceDisplay?.switchedToVoiceOnly == true {
+            callRemoteVideoPaused = true
+        } else if voiceDisplay?.conference == false,
+                  port.cameraCodec != nil,
+                  callCameraAllowed,
+                  AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+            toggleCallCamera()
+        }
         videoTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while self.ownsCallMedia(owner, request, generation, id), self.voiceDisplay?.phase == .ready,

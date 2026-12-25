@@ -872,9 +872,10 @@ struct PiliCommentImageLightbox: View {
                     if let img = loadedImages[currentIndex] {
                         Button {
                             if let data = img.pngData() {
+                                Self.cleanupCommentShareTempFile(shareFileURL)
                                 let url = FileManager.default.temporaryDirectory
-                                    .appendingPathComponent("pili_comment_\(currentIndex).png")
-                                try? data.write(to: url)
+                                    .appendingPathComponent("pili_comment_\(currentIndex)_\(UUID().uuidString.prefix(6)).png")
+                                try? data.write(to: url, options: .atomic)
                                 shareFileURL = url
                             }
                         } label: {
@@ -886,11 +887,34 @@ struct PiliCommentImageLightbox: View {
             }
             .sheet(item: Binding(
                 get: { shareFileURL.map { PiliIdentifiedURL(url: $0) } },
-                set: { if $0 == nil { shareFileURL = nil } }
+                set: {
+                    if $0 == nil {
+                        let finishedURL = shareFileURL
+                        shareFileURL = nil
+                        Self.cleanupCommentShareTempFile(finishedURL)
+                    }
+                }
             )) { item in
                 PiliActivityShareSheet(items: [item.url])
             }
+            .onDisappear {
+                if let remaining = shareFileURL {
+                    shareFileURL = nil
+                    Self.cleanupCommentShareTempFile(remaining)
+                }
+            }
         }
+    }
+
+    private static func cleanupCommentShareTempFile(_ url: URL?) {
+        guard let url, url.isFileURL else { return }
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = tmpRoot.hasSuffix("/") ? tmpRoot : (tmpRoot + "/")
+        guard targetPath.hasPrefix(prefix),
+              url.lastPathComponent.hasPrefix("pili_comment_") else { return }
+        try? fm.removeItem(atPath: targetPath)
     }
 }
 
@@ -1761,35 +1785,47 @@ struct PiliOfflineAudioQueueView: View {
 struct PiliLocalVideoPlayerView: View {
     let localURL: URL
 
+    @Environment(\.dismiss) private var dismiss
     @State private var controller = PiliPlusPlayerController()
+    @State private var hasSecurityScopedAccess = false
 
     var body: some View {
-        VStack(spacing: 12) {
-            PiliPlusPlayerView(controller: controller)
-            Text(localURL.lastPathComponent)
-                .font(.headline)
-                .padding(.horizontal)
-            Text("支持手势亮度/音量、倍速、截屏、全屏默认横屏、定时关闭与画中画播放")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal)
-            Spacer()
+        NavigationStack {
+            VStack(spacing: 12) {
+                PiliPlusPlayerView(controller: controller)
+                Text(localURL.lastPathComponent)
+                    .font(.headline)
+                    .padding(.horizontal)
+                Text("支持手势亮度/音量、倍速、截屏、全屏默认横屏、定时关闭与画中画播放")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+                Spacer()
+            }
+            .navigationTitle("本地视频播放")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
         }
-        .navigationTitle("本地视频播放")
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            let scoped = localURL.startAccessingSecurityScopedResource()
+            if !hasSecurityScopedAccess {
+                hasSecurityScopedAccess = localURL.startAccessingSecurityScopedResource()
+            }
             controller.configurePlaybackURL(
                 url: localURL, quality: 0, qualityLabel: "本地文件",
                 qualities: [], headers: [:], title: localURL.lastPathComponent, artist: "本地视频"
             )
-            if scoped {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                    localURL.stopAccessingSecurityScopedResource()
-                }
+        }
+        .onDisappear {
+            controller.teardown()
+            if hasSecurityScopedAccess {
+                localURL.stopAccessingSecurityScopedResource()
+                hasSecurityScopedAccess = false
             }
         }
-        .onDisappear { controller.teardown() }
     }
 }
 
@@ -2008,10 +2044,20 @@ private struct PiliGaiaGeeTestWebView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onValidated: onValidated) }
 
+    private static func jsLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let raw = String(data: data, encoding: .utf8),
+              raw.count >= 2 else { return "\"\"" }
+        return String(raw.dropFirst().dropLast())
+            .replacingOccurrences(of: "<", with: "\\u003C")
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.userContentController.add(context.coordinator, name: "piliGaia")
+        cfg.userContentController.add(WeakScriptProxy(target: context.coordinator), name: "piliGaia")
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        let gtLit = Self.jsLiteral(gt)
+        let challengeLit = Self.jsLiteral(challenge)
         let html = """
         <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <script src="https://static.geetest.com/static/js/gt.0.4.9.js"></script>
@@ -2019,7 +2065,7 @@ private struct PiliGaiaGeeTestWebView: UIViewRepresentable {
         </head><body><div id="status">正在加载极验组件...</div><div id="cap"></div>
         <script>
         if (window.initGeetest) {
-          initGeetest({gt:'\(gt)',challenge:'\(challenge)',product:'embed',offline:false,new_captcha:true}, function(c){
+          initGeetest({gt:\(gtLit),challenge:\(challengeLit),product:'embed',offline:false,new_captcha:true}, function(c){
             c.appendTo('#cap');
             c.onReady(function(){ document.getElementById('status').innerText='请完成下方极验验证'; });
             c.onSuccess(function(){
@@ -2035,6 +2081,19 @@ private struct PiliGaiaGeeTestWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "piliGaia")
+    }
+
+    private final class WeakScriptProxy: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(target: WKScriptMessageHandler) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
         let onValidated: (String, String) -> Void

@@ -913,7 +913,12 @@ struct SendFriendVerifyView: View {
             outcome = result
             onCompleted(result)
             if result == .accepted {
-                try? await Task.sleep(for: .milliseconds(700))
+                do {
+                    try await Task.sleep(for: .milliseconds(700))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
                 dismiss()
             }
         }

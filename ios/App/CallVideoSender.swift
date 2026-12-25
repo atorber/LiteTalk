@@ -73,13 +73,16 @@ final class CallVideoEncoder {
     private let codec: CallVideoFrame.Codec
     let width: Int
     let height: Int
+    let fps: Int
 
-    init(codec: CallVideoFrame.Codec, width: Int, height: Int) throws {
-        guard (16...640).contains(width), (16...640).contains(height), width % 2 == 0, height % 2 == 0
+    init(codec: CallVideoFrame.Codec, width: Int, height: Int, fps: Int = 24, averageBitRate: Int? = nil) throws {
+        guard (16...1920).contains(width), (16...1920).contains(height), width % 2 == 0, height % 2 == 0
         else { throw CallVideoError.invalidFormat }
+        let safeFPS = max(10, min(fps, 30))
         self.codec = codec
         self.width = width
         self.height = height
+        self.fps = safeFPS
         var result: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault,
             width: Int32(width), height: Int32(height), codecType: codec == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
@@ -87,13 +90,19 @@ final class CallVideoEncoder {
             outputCallback: nil, refcon: nil, compressionSessionOut: &result)
         guard status == noErr, let result else { throw CallVideoError.invalidFormat }
         session = result
+        let pixels = width * height
+        let resolvedBitRate = averageBitRate ?? {
+            if pixels >= 1920 * 1080 { return 1_800_000 }
+            if pixels >= 1280 * 720 { return 1_100_000 }
+            return 450_000
+        }()
         let profile = codec == .h264 ? kVTProfileLevel_H264_Baseline_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel
         let properties: [String: Any] = [
             kVTCompressionPropertyKey_RealTime as String: true,
             kVTCompressionPropertyKey_AllowFrameReordering as String: false,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: 30,
-            kVTCompressionPropertyKey_ExpectedFrameRate as String: 15,
-            kVTCompressionPropertyKey_AverageBitRate as String: 350_000,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval as String: safeFPS * 2,
+            kVTCompressionPropertyKey_ExpectedFrameRate as String: safeFPS,
+            kVTCompressionPropertyKey_AverageBitRate as String: resolvedBitRate,
             kVTCompressionPropertyKey_ProfileLevel as String: profile as Any,
         ]
         guard VTSessionSetProperties(result, propertyDictionary: properties as CFDictionary) == noErr,
@@ -110,7 +119,7 @@ final class CallVideoEncoder {
         let properties = forceIDR ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
         let codec = codec
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: pixel,
-            presentationTimeStamp: time, duration: CMTime(value: 1, timescale: 15),
+            presentationTimeStamp: time, duration: CMTime(value: 1, timescale: Int32(fps)),
             frameProperties: properties, infoFlagsOut: nil) { status, flags, buffer in
                 if status == noErr, let buffer, !flags.contains(.frameDropped) {
                     output(try? CallVideoAccessUnit.make(buffer, codec: codec))
@@ -144,6 +153,7 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private let port: CallVideoPort
     private let generation: UInt32
     private let codec: CallVideoFrame.Codec
+    private let hdDirect: Bool
     private let failure: @Sendable () -> Void
     private let ready: @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void
     private var encoder: CallVideoEncoder?
@@ -195,12 +205,13 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private let capacity = DispatchSemaphore(value: 2)
 
     init(port: CallVideoPort, generation: UInt32, codec: CallVideoFrame.Codec,
-         position: AVCaptureDevice.Position = .front,
+         position: AVCaptureDevice.Position = .front, hdDirect: Bool = true,
          ready: @escaping @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void, failure: @escaping @Sendable () -> Void) {
         self.port = port
         self.generation = generation
         self.codec = codec
         self.position = position
+        self.hdDirect = hdDirect
         self.packetBaseline = port.sentCameraPackets
         self.failure = failure
         self.ready = ready
@@ -273,9 +284,24 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         data.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        guard session.canSetSessionPreset(.vga640x480), session.canAddInput(input), session.canAddOutput(data)
+        let preferredPreset: AVCaptureSession.Preset = hdDirect && session.canSetSessionPreset(.hd1280x720)
+            ? .hd1280x720
+            : .vga640x480
+        guard session.canSetSessionPreset(preferredPreset), session.canAddInput(input), session.canAddOutput(data)
         else { throw CallVideoError.invalidFormat }
-        session.sessionPreset = .vga640x480
+        session.sessionPreset = preferredPreset
+        let targetFPS: Double = hdDirect ? 24 : 15
+        if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS }) {
+            do {
+                try device.lockForConfiguration()
+                let frameDuration = CMTime(value: 1, timescale: Int32(targetFPS))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+                device.unlockForConfiguration()
+            } catch {
+                // Keep device default frame duration if configuration lock is denied.
+            }
+        }
         session.addInput(input)
         session.addOutput(data)
         currentInput = input
@@ -317,14 +343,16 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         let origin = captureStart ?? pts
         captureStart = origin
         let millis = CMTimeConvertScale(CMTimeSubtract(pts, origin), timescale: 1000, method: .roundHalfAwayFromZero)
+        let minIntervalMS: Int64 = hdDirect ? 36 : 55
         guard millis.isNumeric, let captureMS = UInt32(exactly: millis.value),
-              lastFrameMS.map({ Int64(captureMS) - Int64($0) >= 65 }) ?? true else { return }
+              lastFrameMS.map({ Int64(captureMS) - Int64($0) >= minIntervalMS }) ?? true else { return }
         metrics.input()
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
-        if encoder?.width != width || encoder?.height != height {
+        let targetFPS = hdDirect ? 24 : 15
+        if encoder?.width != width || encoder?.height != height || encoder?.fps != targetFPS {
             do {
                 encoder?.finish()
-                encoder = try CallVideoEncoder(codec: codec, width: width, height: height)
+                encoder = try CallVideoEncoder(codec: codec, width: width, height: height, fps: targetFPS)
                 firstFrame = true
             } catch { signalFailure(); return }
         }
