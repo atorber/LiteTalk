@@ -235,19 +235,12 @@ internal class CallVideoEngine(
             cameraHandler = handler
 
             val codec = runCatching {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 480, 640).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, 700_000)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 20)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                }
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                }
-            }.getOrNull()
+                createAvcEncoder(width = 720, height = 1280, bitRate = 1_100_000, fps = 24)
+            }.getOrElse {
+                runCatching {
+                    createAvcEncoder(width = 480, height = 640, bitRate = 700_000, fps = 24)
+                }.getOrNull()
+            }
 
             if (codec == null) {
                 stopCameraPipeline()
@@ -298,6 +291,21 @@ internal class CallVideoEngine(
             } catch (_: Throwable) {
                 stopCameraPipeline()
             }
+        }
+    }
+
+    private fun createAvcEncoder(width: Int, height: Int, bitRate: Int, fps: Int): MediaCodec {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+        return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
     }
 

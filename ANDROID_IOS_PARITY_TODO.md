@@ -73,3 +73,22 @@
   - [x] 发现页补齐「扫一扫」、「附近的人」（定位 + `lbs_find_nearby`）与「摇一摇」（加速度传感器 + `shake_match`）入口
 - [x] **小程序运行时增强**：`MiniProgramRuntime.kt` + `MiniProgramScreen.kt` 接入 `miniprogram_attr_lookup` 与 `miniprogram_attr_batch`，补齐多页路由栈（`navigateTo`/`redirectTo`/`navigateBack`/`reLaunch`/`switchTab`）与原生 JSAPI 桥接（`getSystemInfo`、`setNavigationBarTitle`、`showToast`、`Storage`、剪贴板）。
 - [x] **PiliPlus（B 站 Tab）深化**：`PiliPlusApi.kt` + `PiliPlusTabScreen.kt` 升级多轨道同步滚动 Canvas 原生弹幕引擎、扫码 + SESSDATA/Cookie 登录态管理、动态 / 私信 / 番剧分区与完整播放/弹幕设置面板。
+
+---
+
+## Batch 6 — Build 145（`agent-wechat` v4.14.0）对齐（待跟进）
+
+> 基于合并提交 `dbd8b0cf`（含上游 `26e515ec` / `b983a537`）与 `android/app/src/main/cpp/*.c` 符号核查生成。当前 Android 引用的全部 Rust FFI 符号均已存在，无断链风险；新增 JSON 字段（`partial_text`、`quote_body`、`quote_partial_text`、`is_sender`）均带 `#[serde(default)]`，保持向后兼容。
+
+- [x] **部分文字引用回复（文本与媒体）**：已在 `MessageActionState.kt`、`ChatActionRequests.kt`、`MediaUploadController.kt`、`MediaSendRequests.kt` 透传 `partial_text` / `quote_body` / `quote_partial_text`，并在 `MessageActionSheet.kt` 与 `ChatScreen.kt` 新增「引用部分文字」入口、`PartialQuotePickerDialog` 与 `PendingQuoteBar` 部分引用提示（对齐 iOS `ChatConversationUI.swift` 与 Rust `text_send.rs` / `session_ffi.rs`）。
+- [x] **1v1 高清 24fps 视频上行 & 旧版 type-50 VoIP 语音来电**：`CallVideoEngine.kt` 已升级为优先 `720×1280 @ 24fps / 1.1 Mbps` 上行编码（失败自动回退 `480×640 @ 24fps / 700 kbps`），对齐 Rust `call_video.rs` 与 iOS `CallVideoSender.swift`；旧版 type-50 VoIP 语音来电由 Rust `call_voice/legacy.rs` 与 `call_notifications.rs` 统一投递为 `voice` 事件，已复用 `CallController.handleSyncCallEvents` 接听链路。
+- [x] **好友专属 / 自定义彩铃（RingBack）**：新增 `call/RingBackManager.kt` 并接入 `CallController.kt`，支持账号隔离的彩铃持久化缓存、`ringback_action`（含 `is_sender` 参数）后台刷新、好友专属彩铃优先匹配、`MediaPlayer` 区间循环播放与系统默认铃声降级，来电接听/取消/结束自动停铃（对齐 iOS `WorkspaceNotifications.swift`）。
+- [x] **朋友圈新动态提示与已读同步**：新增 `moments/MomentsFeedReadState.kt`（按账号持久化 `feedReadThrough`、`latestFriendPostTime`、`hasUnreadFriendFeed` 与 `reconcileRemoteFeedRead`），在 `DiscoverEcosystemScreens.kt` 朋友圈入口展示红点指示，并在进入/刷新 `MomentsScreen.kt` 时同步已读时间戳（对齐 iOS `MomentsPanel.swift` / `DiscoverAndMeTabs.swift`）。
+- [x] **微信指数（`wxindex`）与小程序 WeUI 扩展库复核**：确认 Rust 侧 `ecosystem_ext.rs` 与 `wechat-ext-miniprogram` 修复已共享；Android `GlobalSearchRows.kt` 已具备 `kind == "wxindex" || item.indexValue != null || item.indexSeries.isNotEmpty()` 识别与 `WxIndexResultCard` 渲染；小程序侧注记：iOS `MiniProgramJSAPIRouter.swift` 新增 `openBusinessView(businessType == "weappGetPhoneNumber")` 回退原生取号及 `parentAppId` 回退 `metadata.appId`，Android 轻量 `MiniProgramRuntime.kt` 暂未包含双运行时 `openBusinessView` / `openEmbeddedMiniProgram` 路由，后续按需补齐。
+- [x] **评估 `f46f011b` 精简模块（已完成盘点，暂不盲目回滚 1.6 万行）**：以下模块目前仅保留数据/请求/存储层，缺少与 iOS 对应的独立 UI 面板，后续按业务优先级决定恢复或收口：
+  - `topstory/`（缺 `TopStoryPanel`、`TopStorySheets`，保留 12 个 Model/Requests/Store 文件）
+  - `emojistore/` / `stickers/`（缺 `EmojiStorePanel`、`StickerHost`、`StickerPanels`，保留 9 个数据/日志/流程文件）
+  - `search/`（缺 `GlobalSearchLanding`、`GlobalSearchPanel`，保留 `GlobalSearchModel/Controller/Rows`、`MessageSearchScreen`）
+  - `services/`（缺 `CareQuickCallPanel`、`InvoiceTitlesPanel`、`MeServicesPanel`，保留 `RedPacketCoversPanel`、`SubscribeMsgPanel` 及数据层）
+  - `moments/` / `favorites/`（缺 `MomentsInteractions*`、`MomentsMediaViews`、`MomentsRetention*`、`LocalFavoritesScreen`、`ChatRecordFavoriteDialog`、`FavoriteManagePanels`）
+  - `privatechat/`（已删除 `PrivateConversation*`、`PrivateKeyStore`、`PrivateVault`，保留 `PrivateChatScreen` / `PrivateMessageCodec` / `PrivateMessageVault` 且已完成 Swift JSON 转义互通修复）

@@ -126,7 +126,11 @@ internal fun MomentsScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); state.cancel(); latestAuthor?.setActive(false) }
     }
-    LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
+    LaunchedEffect(state) {
+        MomentsFeedReadState.loadForAccount(context, account)
+        state.loadFeed(scope, { latestCall(it) }, "refresh")
+        MomentsFeedReadState.markFeedRead(context, account, System.currentTimeMillis() / 1000L)
+    }
     fun openAuthor(post: MomentPost) {
         state.cancel()
         author?.setActive(false)

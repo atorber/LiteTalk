@@ -161,7 +161,15 @@ internal fun DiscoverTabScreen(
                                 tint = colors.accent,
                                 title = "朋友圈",
                                 subtitle = "动态、评论、点赞与发表",
-                                onClick = { route = DiscoverSubRoute.Moments },
+                                showDot = dev.agentwechat.litetalk.moments.MomentsFeedReadState.hasUnreadFriendFeed,
+                                onClick = {
+                                    dev.agentwechat.litetalk.moments.MomentsFeedReadState.markFeedRead(
+                                        context,
+                                        ownAccount,
+                                        System.currentTimeMillis() / 1000L,
+                                    )
+                                    route = DiscoverSubRoute.Moments
+                                },
                             )
                         }
                     }
@@ -812,6 +820,7 @@ private fun HubEntryRow(
     tint: Color,
     title: String,
     subtitle: String,
+    showDot: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = PyTheme.colors
@@ -852,6 +861,14 @@ private fun HubEntryRow(
                 color = colors.secondaryText,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (showDot) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(colors.destructive),
             )
         }
         Icon(

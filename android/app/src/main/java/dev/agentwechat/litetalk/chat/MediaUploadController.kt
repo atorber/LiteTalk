@@ -328,6 +328,11 @@ internal object ChatMediaPreparer {
             if (quote != null) {
                 obj.put("quote_server_id", quote.serverID)
                 obj.put("quote_created_at", (quote.sentAt.let { if (it > 10_000_000_000L) it / 1000L else it }).coerceAtLeast(1L))
+                val partial = quote.partialText
+                if (!partial.isNullOrEmpty() && partial != quote.body && quote.body.contains(partial)) {
+                    obj.put("quote_body", quote.body)
+                    obj.put("quote_partial_text", partial)
+                }
             }
         }
 

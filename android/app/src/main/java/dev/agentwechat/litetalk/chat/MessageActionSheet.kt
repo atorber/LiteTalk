@@ -328,7 +328,11 @@ internal fun PendingQuoteBar(
             Box(Modifier.width(2.dp).height(28.dp).background(colors.accent.copy(alpha = 0.6f)))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "回复 ${target.senderLabel(threadTitle)}",
+                    text = if (target.partialText != null) {
+                        "回复 ${target.senderLabel(threadTitle)}（部分文字）"
+                    } else {
+                        "回复 ${target.senderLabel(threadTitle)}"
+                    },
                     style = PyTheme.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
                     color = colors.secondaryText,
                     maxLines = 1,
