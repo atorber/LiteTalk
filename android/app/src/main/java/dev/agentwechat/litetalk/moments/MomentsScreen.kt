@@ -130,10 +130,11 @@ internal fun MomentsScreen(
         onDispose { lifecycle.removeObserver(observer); state.cancel(); latestAuthor?.setActive(false) }
     }
     LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
-    LaunchedEffect(state.posts) {
-        if (state.posts.isNotEmpty()) {
+    LaunchedEffect(state.snapshot) {
+        val posts = state.snapshot?.posts.orEmpty()
+        if (posts.isNotEmpty()) {
             withContext(Dispatchers.IO) {
-                MomentsSealedArchive.retainPosts(context, account, state.posts)
+                MomentsSealedArchive.retainPosts(context, account, posts)
             }
         }
     }

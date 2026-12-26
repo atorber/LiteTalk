@@ -1362,7 +1362,7 @@ internal fun TopStoryScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(colors.surface)
+                            .background(colors.cardBackground)
                             .padding(horizontal = PyDim.pagePadding, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,

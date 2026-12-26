@@ -1190,7 +1190,7 @@ private fun StickerPickerTray(
                                         Icon(
                                             imageVector = PyIcons.close,
                                             contentDescription = "管理表情",
-                                            tint = tokenWhite,
+                                            tint = colors.tokenWhite,
                                             modifier = Modifier.size(10.dp),
                                         )
                                     }
