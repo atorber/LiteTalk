@@ -38,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.native.UploadPushNative
-import dev.agentwechat.litetalk.native.RustSession
 import dev.agentwechat.litetalk.notifications.LiteTalkSyncService
 import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.pyui.PyDialog
@@ -114,7 +113,6 @@ internal fun AccountConnectionScreen(
 
     var savedStatus by remember { mutableStateOf("查询中…") }
     var coverageText by remember { mutableStateOf("未检测") }
-    var routeValidationNote by remember { mutableStateOf<String?>(null) }
     var probeSummary by remember { mutableStateOf<String?>(null) }
     var pendingUncertainOp by remember { mutableStateOf(LogoutUncertainJournal.pendingOperation(context, account)) }
     var busy by remember { mutableStateOf(false) }
@@ -134,47 +132,12 @@ internal fun AccountConnectionScreen(
     LaunchedEffect(account) {
         val savedRoute = runCatching { RouteStore.accepted(context).firstOrNull { it.account == account } }.getOrNull()
         if (savedRoute != null) {
-            val routeValid = withContext(Dispatchers.IO) {
-                runCatching { RustSession.isDirectProfile(savedRoute.profile) }.getOrDefault(false)
+            val mask = withContext(Dispatchers.IO) {
+                runCatching { UploadPushNative.directRouteCoverage(savedRoute.profile) }.getOrDefault(0)
             }
-            val diagnosticProfile = if (routeValid) {
-                savedRoute.profile
-            } else {
-                // Saved route was not a valid bootstrap profile: resolve the compiled bootstrap
-                // names with prepareDirectProfile and validate that returned profile before use.
-                val envelope = withContext(Dispatchers.IO) {
-                    runCatching { RustSession.prepareDirectProfile(account) }.getOrNull()
-                }
-                val profile = envelope
-                    ?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
-                    ?.takeIf { it.optString("kind") == "direct_profile" }
-                    ?.optString("profile")
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
-                    ?.takeIf { it.isNotEmpty() }
-                if (profile != null &&
-                    withContext(Dispatchers.IO) {
-                        runCatching { RustSession.isDirectProfile(profile) }.getOrDefault(false)
-                    }
-                ) profile else null
-            }
-            if (diagnosticProfile != null) {
-                val mask = withContext(Dispatchers.IO) {
-                    runCatching { UploadPushNative.directRouteCoverage(diagnosticProfile) }.getOrDefault(0)
-                }
-                coverageText = formatRouteCoverage(mask)
-                routeValidationNote = if (routeValid) {
-                    "已保存直连配置校验通过（RustSession.isDirectProfile）"
-                } else {
-                    "已保存路由校验失败，当前使用内置直连引导配置诊断（prepareDirectProfile）"
-                }
-            } else {
-                coverageText = "当前未读取到有效直连路由"
-                routeValidationNote = "未能校验已保存路由或构建内置直连配置"
-            }
+            coverageText = formatRouteCoverage(mask)
         } else {
             coverageText = "当前未读取到已保存直连路由"
-            routeValidationNote = null
         }
         if (callFeature != null) {
             runCatching { callFeature(JSONObject().put("action", "saved_status")) }
@@ -263,9 +226,6 @@ internal fun AccountConnectionScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text("线路能力：$coverageText", style = type.subheadline, color = colors.primaryText)
-                        routeValidationNote?.let {
-                            Text(it, style = type.caption, color = colors.tertiaryText)
-                        }
                         probeSummary?.let {
                             Text(it, style = type.footnote, color = colors.secondaryText)
                         }
@@ -321,16 +281,11 @@ internal fun AccountConnectionScreen(
                                             val refreshedB64 = env?.optString("profile").orEmpty()
                                             if (env?.optString("kind") == "direct_profile" && refreshedB64.isNotBlank()) {
                                                 val newBytes = runCatching { Base64.decode(refreshedB64, Base64.DEFAULT) }.getOrNull()
-                                                if (newBytes != null && newBytes.isNotEmpty() &&
-                                                    withContext(Dispatchers.IO) {
-                                                        runCatching { RustSession.isDirectProfile(newBytes) }.getOrDefault(false)
-                                                    }
-                                                ) {
+                                                if (newBytes != null && newBytes.isNotEmpty()) {
                                                     val newMask = withContext(Dispatchers.IO) {
                                                         runCatching { UploadPushNative.directRouteCoverage(newBytes) }.getOrDefault(0)
                                                     }
                                                     coverageText = formatRouteCoverage(newMask)
-                                                    routeValidationNote = "刷新后的直连配置校验通过（RustSession.isDirectProfile）"
                                                     notice = "已通过内置 DNS 刷新最新直连路由配置。"
                                                 } else {
                                                     notice = "刷新路由解码失败。"

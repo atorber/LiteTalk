@@ -27,7 +27,6 @@ import dev.agentwechat.litetalk.native.MediaNative
 import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.storage.AccountMediaCache
 import dev.agentwechat.litetalk.storage.MessageStore
-import dev.agentwechat.litetalk.storage.DeferredCommandCodec
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
 import dev.agentwechat.litetalk.contacts.IncomingFriendItem
 import dev.agentwechat.litetalk.moments.MomentsMediaReceipt
@@ -35,8 +34,6 @@ import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -236,8 +233,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         state = InboxState.Restoring(saved.account)
         operation = scope.launch {
             var session: RustSession? = null
-            var wakeGeneration = 0L
-            var wakeListener: PushWakeListener? = null
             try {
                 publishLocal()
                 val installation = withContext(Dispatchers.IO) { installationID(app) }
@@ -263,19 +258,9 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     }
                     pushReply.optString("kind") != "error"
                 }.getOrDefault(false)
-                if (pushStarted) {
-                    val listener = PushWakeListener()
-                    if (runCatching { session.setPushWake(nativeGeneration, listener) }.getOrDefault(false)) {
-                        wakeListener = listener
-                        wakeGeneration = nativeGeneration
-                    } else {
-                        listener.close()
-                    }
-                }
                 var useForegroundSync = true
                 var lastHeartbeatAt = System.currentTimeMillis()
                 var transport: String? = null
-                var deferredReprojectAttempted = false
                 while (isActive && foreground && generation == ticket) {
                     var more = true
                     var pages = 0
@@ -311,13 +296,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                             require(reply.optString("kind") == "page")
                             val page = reply.getJSONObject("page")
                             withContext(Dispatchers.IO) { store.applyPage(page, before) }
-                            val pendingDeferred = withContext(Dispatchers.IO) { store.deferredCommands().isNotEmpty() }
-                            if (pendingDeferred && (!deferredReprojectAttempted ||
-                                    (page.optJSONArray("deferred")?.length() ?: 0) > 0)
-                            ) {
-                                deferredReprojectAttempted = true
-                                runCatching { reprojectStoredDeferred(session) }
-                            }
                             if (hadPriorCursor) {
                                 syncedIncoming = page.optJSONArray("messages")
                                 syncedCallEvents = page.optJSONArray("callEvents")
@@ -362,25 +340,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                             val remaining = deadline - System.currentTimeMillis()
                             if (remaining <= 0L) break
                             val slice = remaining.coerceAtMost(PUSH_POLL_SLICE_MS)
-                            val activeListener = wakeListener
-                            val wakeReason = if (activeListener != null) {
-                                runCatching {
-                                    withTimeoutOrNull(slice) {
-                                        select<Int> {
-                                            refreshRequests.onReceive { 1 }
-                                            activeListener.wakeSignal.onReceive { 2 }
-                                        }
-                                    }
-                                }.getOrNull()
-                            } else {
-                                if (withTimeoutOrNull(slice) { refreshRequests.receive() } != null) 1 else null
-                            }
-                            if (wakeReason == 1) {
+                            if (withTimeoutOrNull(slice) { refreshRequests.receive() } != null) {
                                 wokeByRefresh = true
                                 break
                             }
-                            // wakeReason == 2 means the native wake trampoline fired; still poll
-                            // takePushEvents/drainPush below so events are consumed exactly once.
                             if (pushStarted) {
                                 val events = runCatching { session.takePushEvents(nativeGeneration) }.getOrDefault(0L)
                                 if (events != 0L) {
@@ -403,15 +366,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                                             hb.optString("kind") != "error"
                                         }
                                     }.getOrDefault(false)
-                                    if (!hbOk) {
-                                        pushStarted = false
-                                        if (wakeGeneration != 0L) {
-                                            runCatching { session.setPushWake(wakeGeneration, null) }
-                                            wakeGeneration = 0L
-                                        }
-                                        wakeListener?.close()
-                                        wakeListener = null
-                                    }
+                                    if (!hbOk) pushStarted = false
                                 }
                             }
                         }
@@ -441,34 +396,8 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             } finally {
                 refreshing = false
                 if (owner === session) { owner = null; canSend = false }
-                val closingSession = session
-                if (closingSession != null && wakeGeneration != 0L) {
-                    runCatching { closingSession.setPushWake(wakeGeneration, null) }
-                    wakeGeneration = 0L
-                }
-                wakeListener?.close()
-                wakeListener = null
-                withContext(NonCancellable + Dispatchers.IO) { closingSession?.close() }
+                withContext(NonCancellable + Dispatchers.IO) { session?.close() }
             }
-        }
-    }
-
-    /**
-     * Reproject previously deferred authenticated commands locally (no network).
-     * The projected message rows are applied through [MessageStore.applyPage] while the
-     * existing sync cursor is preserved (Rust returns an empty cursor by design), then the
-     * deferred table is replaced with the still-unprojected remainder.
-     */
-    private suspend fun reprojectStoredDeferred(session: RustSession) {
-        val commands = withContext(Dispatchers.IO) { store.deferredCommands() }
-        val input = DeferredCommandCodec.encodeForReprojection(commands) ?: return
-        val raw = session.reprojectDeferred(input, saved.account) ?: return
-        val reply = runCatching { JSONObject(String(raw, Charsets.UTF_8)) }.getOrNull() ?: return
-        withContext(Dispatchers.IO) {
-            val currentCursor = store.cursor()
-            val page = JSONObject(reply.toString()).apply { put("cursor", currentCursor) }
-            store.applyPage(page, currentCursor)
-            store.replaceDeferred(reply.optJSONArray("deferred"))
         }
     }
 
@@ -2266,24 +2195,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         is RustSession.TimedOut -> "连接超时，请稍后重试。"
         is InboxFailure -> failure.detail
         else -> "连接或本机消息存储暂时不可用，请重试。"
-    }
-}
-
-/**
- * Native push-wake listener bridge. JNI calls [onPushWake] from a Rust worker
- * thread; it only wakes the conflated Kotlin channel and never calls back into
- * the bridge, which Rust forbids while holding its wake lock.
- */
-internal class PushWakeListener {
-    val wakeSignal = Channel<Unit>(Channel.CONFLATED)
-    @Volatile private var closed = false
-
-    fun onPushWake() {
-        if (!closed) wakeSignal.trySend(Unit)
-    }
-
-    fun close() {
-        closed = true
     }
 }
 
