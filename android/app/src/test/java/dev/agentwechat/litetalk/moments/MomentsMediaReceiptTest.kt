@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.io.File
 
 class MomentsMediaReceiptTest {
     private val digest = "a".repeat(64)
@@ -59,5 +60,25 @@ class MomentsMediaReceiptTest {
         assertNull(MomentsMediaReceipt.refusalCode("""{"kind":"error"}""".toByteArray(), 17))
         val oversized = ByteArray(MomentsMediaReceipt.MAX_REFUSAL_BYTES + 1)
         assertNull(MomentsMediaReceipt.refusalCode(oversized, oversized.size))
+    }
+
+    @Test fun sha256Hex_matchesKnownDigestAndStreamsOversizeFiles() {
+        val dir = File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        val file = File.createTempFile("moments-receipt-", ".bin", dir)
+        try {
+            file.writeText("abc")
+            assertEquals(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                MomentsMediaReceipt.sha256Hex(file),
+            )
+            val large = ByteArray(150_000) { (it % 251).toByte() }
+            file.writeBytes(large)
+            val expected = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(large)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            assertEquals(expected, MomentsMediaReceipt.sha256Hex(file))
+        } finally {
+            file.delete()
+        }
     }
 }

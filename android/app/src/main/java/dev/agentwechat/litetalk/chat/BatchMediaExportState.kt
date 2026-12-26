@@ -130,6 +130,17 @@ internal data class BatchExportUiState(
 }
 
 internal object BatchMediaExportReducer {
+    /**
+     * Without a readable media lease only ordinary files can be exported via SAF;
+     * image/video candidates are hidden so the gallery/save action cannot be
+     * offered for them.
+     */
+    fun exportableCandidates(
+        candidates: List<BatchExportCandidate>,
+        mediaReadAvailable: Boolean,
+    ): List<BatchExportCandidate> =
+        if (mediaReadAvailable) candidates else candidates.filter { it.type == BatchExportMediaType.FILE }
+
     fun initial(
         candidates: List<BatchExportCandidate>,
         initialFilter: BatchExportFilter = BatchExportFilter.ALL,

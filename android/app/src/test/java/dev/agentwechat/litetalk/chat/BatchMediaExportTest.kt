@@ -237,4 +237,13 @@ class BatchMediaExportTest {
         assertTrue(BatchMediaExportIo.canWriteMediaStore(28, legacyPermissionGranted = true))
         assertTrue(BatchMediaExportIo.canWriteMediaStore(29, legacyPermissionGranted = false))
     }
+
+    @Test
+    fun withoutMediaLeaseOnlySafeFileCandidatesRemainAvailable() {
+        val all = sampleCandidates()
+        assertEquals(all, BatchMediaExportReducer.exportableCandidates(all, mediaReadAvailable = true))
+        val filesOnly = BatchMediaExportReducer.exportableCandidates(all, mediaReadAvailable = false)
+        assertEquals(listOf("3"), filesOnly.map { it.id })
+        assertTrue(filesOnly.all { it.type == BatchExportMediaType.FILE })
+    }
 }

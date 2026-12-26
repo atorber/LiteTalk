@@ -285,7 +285,18 @@ internal fun ConversationMediaShelfDialog(
 
             PyRowDivider()
 
-            val exportableCount = imageRows.size + videoRows.size + fileRows.size
+            val mediaReadAvailable = canReadMedia && readMedia != null
+            val exportableMediaCount = if (mediaReadAvailable) imageRows.size + videoRows.size else 0
+            val exportableFileCount = if (readFile != null) fileRows.size else 0
+            val exportableCount = exportableMediaCount + exportableFileCount
+            if (exportableCount == 0 && (imageRows.isNotEmpty() || videoRows.isNotEmpty() || fileRows.isNotEmpty())) {
+                Text(
+                    text = "当前会话媒体读取租约未就绪，暂无法批量导出；请保持会话连接后重试。",
+                    style = type.footnote,
+                    color = colors.secondaryText,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

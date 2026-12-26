@@ -142,12 +142,20 @@ internal fun TranslatePanel(
     var ocrState by remember(account) { mutableStateOf<OcrTranslateUiState>(OcrTranslateUiState.Idle) }
     var ocrJob by remember(account) { mutableStateOf<Job?>(null) }
 
+    fun replaceDecodedImage(next: DecodedOcrImage?) {
+        val previous = decodedImage
+        decodedImage = next
+        if (previous != null && previous !== next && !previous.bitmap.isRecycled) {
+            runCatching { previous.bitmap.recycle() }
+        }
+    }
+
     DisposableEffect(account) {
         onDispose {
             ocrGate.invalidate()
             ocrJob?.cancel()
             ocrJob = null
-            decodedImage = null
+            replaceDecodedImage(null)
         }
     }
 
@@ -207,15 +215,19 @@ internal fun TranslatePanel(
                 when (val loaded = OcrBitmapLoader.load(context.contentResolver, uri)) {
                     is OcrBitmapLoadResult.Failed -> {
                         if (ocrGate.isCurrent(token)) {
-                            decodedImage = null
+                            replaceDecodedImage(null)
                             ocrState = OcrTranslateUiState.Error(loaded.message)
                         }
                     }
                     is OcrBitmapLoadResult.Loaded -> {
-                        if (ocrGate.isCurrent(token)) decodedImage = loaded.image
-                        val result = ocrEngine.recognize(loaded.image.bitmap)
-                        if (ocrGate.isCurrent(token)) {
-                            ocrState = OcrTranslateStateMachine.applyRecognitionResult(result)
+                        if (!ocrGate.isCurrent(token)) {
+                            runCatching { loaded.image.bitmap.recycle() }
+                        } else {
+                            replaceDecodedImage(loaded.image)
+                            val result = ocrEngine.recognize(loaded.image.bitmap)
+                            if (ocrGate.isCurrent(token)) {
+                                ocrState = OcrTranslateStateMachine.applyRecognitionResult(result)
+                            }
                         }
                     }
                 }
@@ -393,7 +405,7 @@ internal fun TranslatePanel(
                         ocrJob?.cancel()
                         ocrJob = null
                         selectedImageUri = null
-                        decodedImage = null
+                        replaceDecodedImage(null)
                         ocrState = OcrTranslateStateMachine.reset()
                     },
                     onEditRecognizedText = { edited ->

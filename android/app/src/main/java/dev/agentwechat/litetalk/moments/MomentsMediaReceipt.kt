@@ -1,6 +1,8 @@
 package dev.agentwechat.litetalk.moments
 
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 
 /**
  * Validates the two JSON replies of the Moments streaming-media JNI contract:
@@ -52,5 +54,19 @@ internal object MomentsMediaReceipt {
         }.getOrNull() ?: return null
         val code = reply.optString("error")
         return code.takeIf { it.isNotBlank() }
+    }
+
+    /** Compute the lowercase SHA-256 of a landed media file for receipt cross-checking. */
+    fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }

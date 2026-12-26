@@ -1502,6 +1502,11 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                             val verified = MomentsMediaReceipt.parseVerified(receiptBytes)
                                 ?: return@withContext null
                             if (temp.length() != verified.byteCount) return@withContext null
+                            val actualSha256 = MomentsMediaReceipt.sha256Hex(temp)
+                            if (actualSha256 != verified.sha256) {
+                                Log.w(TAG, "朋友圈媒体摘要校验失败($cacheCategory/$cacheKey)")
+                                return@withContext null
+                            }
                             val mediaKind = verified.mediaKind
                                 ?: sniffMediaExt(temp).let { if (it == "mp4") "video" else "image" }
                             val ext = if (mediaKind == "video") "mp4" else sniffMediaExt(temp)

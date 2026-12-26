@@ -144,7 +144,8 @@ internal object OcrBitmapLoader {
             if (rotated !== source) source.recycle()
             rotated
         } catch (_: OutOfMemoryError) {
-            source
+            runCatching { if (!source.isRecycled) source.recycle() }
+            throw IllegalStateException("图片方向矫正失败（内存不足），请压缩图片后重试。")
         }
     }
 }
@@ -174,10 +175,20 @@ internal class MlKitChineseImageOcrEngine(
                 )
             }
 
+            val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun closeRecognizerOnce() {
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { recognizer.close() }
+                }
+            }
+
             try {
                 withTimeout(timeoutMs) {
                     suspendCancellableCoroutine { cont ->
                         val input = InputImage.fromBitmap(bitmap, 0)
+                        // Closing the recognizer cancels/aborts the in-flight ML Kit
+                        // task when the coroutine times out or is cancelled.
+                        cont.invokeOnCancellation { closeRecognizerOnce() }
                         recognizer.process(input)
                             .addOnSuccessListener { visionText ->
                                 if (!cont.isActive) return@addOnSuccessListener
@@ -230,7 +241,7 @@ internal class MlKitChineseImageOcrEngine(
             } catch (e: Exception) {
                 OcrRecognitionResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。")
             } finally {
-                runCatching { recognizer.close() }
+                closeRecognizerOnce()
             }
         }
     }

@@ -83,11 +83,23 @@ internal fun BatchMediaExportDialog(
     val colors = PyTheme.colors
     val type = PyTheme.type
 
-    val (candidates, rowById) = remember(messages) { BatchMediaExportIo.extractCandidates(messages) }
-    var state by remember(candidates) { mutableStateOf(BatchMediaExportReducer.initial(candidates)) }
+    val (allCandidates, rowById) = remember(messages) { BatchMediaExportIo.extractCandidates(messages) }
+    val mediaReadAvailable = canReadMedia && readMedia != null
+    val candidates = remember(allCandidates, mediaReadAvailable) {
+        BatchMediaExportReducer.exportableCandidates(allCandidates, mediaReadAvailable)
+    }
+    val initialMode = if (mediaReadAvailable) {
+        BatchExportMode.GALLERY_MEDIA_STORE
+    } else {
+        BatchExportMode.DIRECTORY_SAF
+    }
+    var state by remember(candidates, initialMode) {
+        mutableStateOf(BatchMediaExportReducer.initial(candidates, initialMode = initialMode))
+    }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     val cancelFlag = remember { AtomicBoolean(false) }
     var legacyPermissionDenied by remember { mutableStateOf(false) }
+    var mediaModeBlocked by remember { mutableStateOf(false) }
 
     fun cancelActiveExport() {
         cancelFlag.set(true)
@@ -138,10 +150,10 @@ internal fun BatchMediaExportDialog(
                     )
                     when (mode) {
                         BatchExportMode.GALLERY_MEDIA_STORE -> BatchMediaExportIo.exportToMediaStore(
-                            context = context,
-                            candidate = candidate,
-                            row = row,
-                            readMedia = if (canReadMedia) readMedia else null,
+                                        context = context,
+                                        candidate = candidate,
+                                        row = row,
+                                        readMedia = if (mediaReadAvailable) readMedia else null,
                             safeFileName = safeName,
                             registerCleanup = registerCleanup,
                         )
@@ -153,7 +165,7 @@ internal fun BatchMediaExportDialog(
                                 treeUri = tree,
                                 candidate = candidate,
                                 row = row,
-                                readMedia = if (canReadMedia) readMedia else null,
+                                readMedia = if (mediaReadAvailable) readMedia else null,
                                 readFile = readFile,
                                 safeFileName = safeName,
                                 registerCleanup = registerCleanup,
@@ -219,9 +231,25 @@ internal fun BatchMediaExportDialog(
                             } else {
                                 BatchExportMode.DIRECTORY_SAF
                             }
-                            state = BatchMediaExportReducer.setMode(state, nextMode)
+                            if (nextMode == BatchExportMode.GALLERY_MEDIA_STORE && !mediaReadAvailable) {
+                                mediaModeBlocked = true
+                            } else {
+                                mediaModeBlocked = false
+                                state = BatchMediaExportReducer.setMode(state, nextMode)
+                            }
                         },
                     )
+                    if (!mediaReadAvailable) {
+                        PyNotice(
+                            title = "相册模式不可用",
+                            content = if (mediaModeBlocked) {
+                                "当前会话缺少媒体读取租约，无法保存到相册；请使用「导出到目录（SAF）」导出普通文件。"
+                            } else {
+                                "当前会话缺少媒体读取租约，已切换为「导出到目录（SAF）」；普通文件由 SAF 流式导出。"
+                            },
+                            tone = if (mediaModeBlocked) PyNoticeTone.Warning else PyNoticeTone.Info,
+                        )
+                    }
 
                     // 类型筛选（带计数）
                     PySegmentedControl(
@@ -341,10 +369,13 @@ internal fun BatchMediaExportDialog(
                             } else {
                                 "选择目录并导出 (${state.selectedCount})"
                             },
-                            enabled = state.selectedCount > 0,
+                            enabled = state.selectedCount > 0 &&
+                                (state.mode != BatchExportMode.GALLERY_MEDIA_STORE || mediaReadAvailable),
                             onClick = {
                                 if (state.mode == BatchExportMode.GALLERY_MEDIA_STORE) {
-                                    if (BatchMediaExportIo.requiresLegacyStoragePermission() &&
+                                    if (!mediaReadAvailable) {
+                                        mediaModeBlocked = true
+                                    } else if (BatchMediaExportIo.requiresLegacyStoragePermission() &&
                                         !BatchMediaExportIo.hasLegacyStoragePermission(context)
                                     ) {
                                         legacyPermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
