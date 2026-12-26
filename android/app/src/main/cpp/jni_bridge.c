@@ -33,6 +33,17 @@ extern size_t xm_contact_search_initials(const uint8_t *input, size_t len,
 typedef struct XMNativeSession XMNativeSession;
 typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
 extern XMNativeReply xm_session_prepare_direct_discovery(void);
+// Local foreground signal only. The callback must not reenter the bridge, and the
+// context must stay live until a matching removal (null callback) or revocation
+// returns. Rust holds its wake mutex across both, so removal waits out a callback.
+typedef void (*XMForegroundWake)(void *context);
+extern uint8_t xm_session_set_push_wake(const XMNativeSession *handle, uint64_t generation,
+                                        XMForegroundWake callback, void *context);
+extern XMNativeReply xm_session_prepare_direct_profile(const uint8_t *, size_t);
+extern uint8_t xm_session_is_direct_profile(const uint8_t *, size_t);
+extern size_t xm_reproject_deferred(const uint8_t *input, size_t input_len,
+                                    const uint8_t *account, size_t account_len,
+                                    uint8_t *output, size_t capacity);
 extern XMNativeSession *xm_session_new_for_direct_discovery(
     const uint8_t *, size_t, const uint8_t *, size_t);
 extern XMNativeSession *xm_session_new_with_direct_route(
@@ -78,6 +89,92 @@ static jbyteArray session_reply(JNIEnv *env, XMNativeReply reply) {
 XM_JNI(jbyteArray, prepareDiscovery)(JNIEnv *env, jclass clazz) {
   (void)clazz;
   return session_reply(env, xm_session_prepare_direct_discovery());
+}
+
+// Resolve only the compiled bootstrap names for an account. No login, no vault,
+// no WeChat endpoint: it is the same call iOS makes before a direct-route attempt.
+XM_JNI(jbyteArray, prepareDirectProfile)(JNIEnv *env, jclass clazz, jstring account) {
+  (void)clazz;
+  if (account == NULL) return NULL;
+  const char *utf8 = (*env)->GetStringUTFChars(env, account, NULL);
+  if (utf8 == NULL) return NULL;
+  size_t len = strlen(utf8);
+  jbyteArray out = NULL;
+  if (len > 0 && len <= 128) {
+    out = session_reply(env, xm_session_prepare_direct_profile((const uint8_t *)utf8, len));
+  }
+  (*env)->ReleaseStringUTFChars(env, account, utf8);
+  return out;
+}
+
+// Validate a stored bootstrap profile without opening the network or the vault.
+XM_JNI(jboolean, isDirectProfile)(JNIEnv *env, jclass clazz, jbyteArray profile) {
+  (void)clazz;
+  if (profile == NULL) return JNI_FALSE;
+  jsize count = (*env)->GetArrayLength(env, profile);
+  if (count <= 0 || count > 16 * 1024) return JNI_FALSE;
+  uint8_t *bytes = (uint8_t *)malloc((size_t)count);
+  if (bytes == NULL) return JNI_FALSE;
+  (*env)->GetByteArrayRegion(env, profile, 0, count, (jbyte *)bytes);
+  uint8_t ok = 0;
+  if (!(*env)->ExceptionCheck(env)) ok = xm_session_is_direct_profile(bytes, (size_t)count);
+  free(bytes);
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Reproject this account's stored authenticated commands with no network access.
+// The reply can be up to 3 MiB, so the buffer grows to what Rust reports it needs
+// (same bounded retry shape as previewPicture) instead of guessing a capacity.
+XM_JNI(jbyteArray, reprojectDeferred)(JNIEnv *env, jclass clazz,
+                                      jbyteArray commands, jstring account) {
+  (void)clazz;
+  if (commands == NULL || account == NULL) return NULL;
+  jsize count = (*env)->GetArrayLength(env, commands);
+  if (count <= 0 || count > 3 * 1024 * 1024) return NULL;
+  const char *name = (*env)->GetStringUTFChars(env, account, NULL);
+  if (name == NULL) return NULL;
+  size_t name_len = strlen(name);
+  if (name_len == 0 || name_len > 512) {
+    (*env)->ReleaseStringUTFChars(env, account, name);
+    return NULL;
+  }
+  uint8_t *bytes = (uint8_t *)malloc((size_t)count);
+  if (bytes == NULL) {
+    (*env)->ReleaseStringUTFChars(env, account, name);
+    return NULL;
+  }
+  (*env)->GetByteArrayRegion(env, commands, 0, count, (jbyte *)bytes);
+  jbyteArray out = NULL;
+  if (!(*env)->ExceptionCheck(env)) {
+    uint8_t *buffer = NULL;
+    size_t capacity = 64 * 1024;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      uint8_t *next = (uint8_t *)realloc(buffer, capacity);
+      if (next == NULL) {
+        free(buffer);
+        buffer = NULL;
+        break;
+      }
+      buffer = next;
+      size_t need = xm_reproject_deferred(bytes, (size_t)count,
+                                          (const uint8_t *)name, name_len,
+                                          buffer, capacity);
+      if (need == 0) break;
+      if (need <= capacity) {
+        out = (*env)->NewByteArray(env, (jsize)need);
+        if (out != NULL) {
+          (*env)->SetByteArrayRegion(env, out, 0, (jsize)need, (const jbyte *)buffer);
+        }
+        break;
+      }
+      if (need > 3 * 1024 * 1024) break;
+      capacity = need;
+    }
+    free(buffer);
+  }
+  free(bytes);
+  (*env)->ReleaseStringUTFChars(env, account, name);
+  return out;
 }
 
 XM_JNI(jlong, sessionNewDiscovery)(JNIEnv *env, jclass clazz,
@@ -589,6 +686,124 @@ XM_JNI(jstring, contactSearchInitials)(JNIEnv *env, jclass clazz, jstring input)
   (*env)->ReleaseStringUTFChars(env, input, utf8);
   return out;
 }
+// ------------------------------------------------- push wake signal
+
+// One live wake registration per session. Rust keeps only one wake slot per
+// foreground scope and refuses a second context while it is occupied, so this
+// registry exists to remember WHICH context to hand back on removal: Rust clears
+// the slot only when the removal carries the same context pointer.
+#define XM_WAKE_SLOTS 8
+
+typedef struct {
+  const XMNativeSession *session;
+  uint64_t generation;
+  jobject listener;  // global ref, NULL when the slot is free
+  jmethodID signal;
+} XMWakeSlot;
+
+static XMWakeSlot g_wake[XM_WAKE_SLOTS];
+
+static void wake_release(JNIEnv *env, XMWakeSlot *slot, int unregister) {
+  if (slot->listener == NULL) return;
+  if (unregister && slot->session != NULL) {
+    // A stale generation simply returns zero here and leaves nothing to clear:
+    // that scope was already revoked, which cleared its wake slot.
+    xm_session_set_push_wake(slot->session, slot->generation, NULL, (void *)slot);
+  }
+  (*env)->DeleteGlobalRef(env, slot->listener);
+  slot->session = NULL;
+  slot->generation = 0;
+  slot->listener = NULL;
+  slot->signal = NULL;
+}
+
+// Runs on a Rust worker thread. It only forwards a signal to Kotlin and never
+// calls back into the bridge, which the Rust side forbids while it holds its lock.
+static void wake_trampoline(void *context) {
+  XMWakeSlot *slot = (XMWakeSlot *)context;
+  if (slot == NULL || slot->listener == NULL) return;
+  JNIEnv *env = attach_env();
+  if (env == NULL) return;
+  (*env)->CallVoidMethod(env, slot->listener, slot->signal);
+  if ((*env)->ExceptionCheck(env)) {
+    // A throwing listener must not poison the push worker.
+    (*env)->ExceptionClear(env);
+  }
+}
+
+XM_JNI(jboolean, setPushWake)(JNIEnv *env, jclass clazz, jlong handle,
+                              jlong generation, jobject listener) {
+  (void)clazz;
+  const XMNativeSession *session = (const XMNativeSession *)(intptr_t)handle;
+  if (session == NULL) return JNI_FALSE;
+
+  XMWakeSlot *existing = NULL;
+  XMWakeSlot *free_slot = NULL;
+  for (size_t i = 0; i < XM_WAKE_SLOTS; ++i) {
+    if (g_wake[i].listener != NULL && g_wake[i].session == session) {
+      existing = &g_wake[i];
+    } else if (g_wake[i].listener == NULL && free_slot == NULL) {
+      free_slot = &g_wake[i];
+    }
+  }
+
+  if (listener == NULL) {
+    if (existing == NULL) return JNI_FALSE;
+    wake_release(env, existing, 1);
+    return JNI_TRUE;
+  }
+
+  // Rust refuses to overwrite an occupied wake slot, so drop our own first.
+  // If every slot is busy, reuse the one we just released.
+  if (existing != NULL) {
+    if (free_slot == NULL) free_slot = existing;
+    wake_release(env, existing, 1);
+  }
+  if (free_slot == NULL) return JNI_FALSE;
+
+  jclass listener_class = (*env)->GetObjectClass(env, listener);
+  if (listener_class == NULL) return JNI_FALSE;
+  jmethodID signal = (*env)->GetMethodID(env, listener_class, "onPushWake", "()V");
+  (*env)->DeleteLocalRef(env, listener_class);
+  if (signal == NULL) {
+    (*env)->ExceptionClear(env);
+    return JNI_FALSE;
+  }
+  jobject global = (*env)->NewGlobalRef(env, listener);
+  if (global == NULL) return JNI_FALSE;
+
+  free_slot->session = session;
+  free_slot->generation = (uint64_t)generation;
+  free_slot->listener = global;
+  free_slot->signal = signal;
+  uint8_t ok = xm_session_set_push_wake(session, (uint64_t)generation,
+                                       wake_trampoline, (void *)free_slot);
+  if (!ok) {
+    // Refused: keep no global ref alive for a slot Rust never accepted.
+    (*env)->DeleteGlobalRef(env, global);
+    free_slot->session = NULL;
+    free_slot->generation = 0;
+    free_slot->listener = NULL;
+    free_slot->signal = NULL;
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// Release every wake context bound to a session. Called from RustSession.close
+// BEFORE the native session is freed, while the handle is still valid: a wake
+// context must never outlive the session whose scope it belongs to.
+XM_JNI(void, releasePushWake)(JNIEnv *env, jclass clazz, jlong handle) {
+  (void)clazz;
+  if (handle == 0) return;
+  const XMNativeSession *session = (const XMNativeSession *)(intptr_t)handle;
+  for (size_t i = 0; i < XM_WAKE_SLOTS; ++i) {
+    if (g_wake[i].listener != NULL && g_wake[i].session == session) {
+      wake_release(env, &g_wake[i], 1);
+    }
+  }
+}
+
 // ------------------------------------------------- vault wrappers (testing)
 
 /// Thin Kotlin-facing views of the same `xm_vault_*` hooks the Rust core uses.

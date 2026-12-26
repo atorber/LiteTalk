@@ -29,6 +29,7 @@ import dev.agentwechat.litetalk.storage.AccountMediaCache
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
 import dev.agentwechat.litetalk.contacts.IncomingFriendItem
+import dev.agentwechat.litetalk.moments.MomentsMediaReceipt
 import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
@@ -1297,10 +1298,9 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             }
             .toString()
             .toByteArray(Charsets.UTF_8)
-        return fetchIntoAccountCache(
+        return fetchMomentIntoAccountCache(
             session = session,
             control = control,
-            kind = MediaNative.MOMENTS,
             cacheCategory = "moments",
             cacheKey = cacheKey,
         )
@@ -1449,6 +1449,75 @@ internal class InboxController(context: Context, private val saved: SavedAccount
             throw cancelled
         } catch (failure: Exception) {
             Log.w(TAG, "媒体下载失败($cacheCategory/$cacheKey)", failure)
+            null
+        } finally {
+            staging?.delete()
+        }
+    }
+
+    /**
+     * Moments media uses the two-phase streaming pipeline (`prepare_moments_media`
+     * then `moments_media_job_into`), mirroring iOS `SpecializedOperations.stream`.
+     * Admission runs on the borrowed session; only the frozen one-shot job writes
+     * the private staging file, so large videos never need their bytes on the heap.
+     */
+    private suspend fun fetchMomentIntoAccountCache(
+        session: RustSession,
+        control: ByteArray,
+        cacheCategory: String,
+        cacheKey: String,
+    ): Pair<File, String>? {
+        var staging: File? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                currentCoroutineContext().ensureActive()
+                val failure = ByteArray(RustSession.MOMENTS_FAILURE_BYTES)
+                val failureLength = IntArray(1)
+                val job = session.prepareMomentsMedia(control, failure, failureLength)
+                if (job == null) {
+                    val code = MomentsMediaReceipt.refusalCode(failure, failureLength[0])
+                    Log.w(TAG, "朋友圈媒体准备被拒绝($cacheCategory/$cacheKey): ${code ?: "invalid_reply"}")
+                    return@withContext null
+                }
+                job.use { prepared ->
+                    val root = app.cacheDir.canonicalFile
+                    val temp = File.createTempFile("xm-media-", ".part", root).also { staging = it }
+                    Os.chmod(temp.path, 0x180) // 0600
+                    ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { descriptor ->
+                        val transfer = MediaNative.Transfer()
+                        try {
+                            val receiptBytes = suspendCancellableCoroutine<ByteArray> { continuation ->
+                                continuation.invokeOnCancellation { transfer.cancel() }
+                                try {
+                                    if (continuation.isActive) {
+                                        val reply = session.momentsMediaJobIntoBlocking(
+                                            prepared, descriptor.fd, transfer,
+                                        ) ?: throw IllegalStateException("Moments media fetch rejected")
+                                        continuation.resume(reply)
+                                    }
+                                } catch (failure: Throwable) {
+                                    continuation.resumeWithException(failure)
+                                }
+                            }
+                            val verified = MomentsMediaReceipt.parseVerified(receiptBytes)
+                                ?: return@withContext null
+                            if (temp.length() != verified.byteCount) return@withContext null
+                            val mediaKind = verified.mediaKind
+                                ?: sniffMediaExt(temp).let { if (it == "mp4") "video" else "image" }
+                            val ext = if (mediaKind == "video") "mp4" else sniffMediaExt(temp)
+                            val persisted = mediaCache.putFile(cacheCategory, cacheKey, temp, ext)
+                                ?: return@withContext null
+                            persisted to mediaKind
+                        } finally {
+                            transfer.close()
+                        }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w(TAG, "朋友圈媒体下载失败($cacheCategory/$cacheKey)", failure)
             null
         } finally {
             staging?.delete()

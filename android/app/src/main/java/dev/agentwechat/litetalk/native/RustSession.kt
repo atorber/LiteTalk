@@ -141,12 +141,85 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         }
     }
 
-    internal suspend fun openVideoStream(control: ByteArray): CallNative.VideoStreamHandle? =
+    /**
+     * Open a foreground video stream. Returns null when Rust refuses; [failure]
+     * then holds a sanitized `stage: detail` reason so a failure is diagnosable.
+     * The returned handle keeps reading through [transfer], which must stay open
+     * for as long as the handle is used.
+     */
+    internal suspend fun openVideoStream(
+        control: ByteArray,
+        transfer: MediaNative.Transfer,
+        failure: ByteArray? = null,
+    ): CallNative.VideoStreamHandle? = withContext(Dispatchers.IO) {
+        val error = failure ?: ByteArray(VIDEO_STREAM_ERROR_BYTES)
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val raw = CallNative.videoStreamOpen(handle, control, transfer.id, error)
+            if (raw == 0L) null else CallNative.VideoStreamHandle(raw, transfer.id)
+        }
+    }
+
+    /**
+     * Freeze a Moments media slot. Returns a job handle that outlives the session
+     * read lock: the later download holds no session pointer, which is what lets a
+     * large video stream to disk instead of sitting on the Kotlin heap.
+     * Returns null when admission was refused; [failure] then holds the JSON
+     * envelope and [failureLength] its byte count.
+     */
+    internal suspend fun prepareMomentsMedia(
+        control: ByteArray,
+        failure: ByteArray = ByteArray(MOMENTS_FAILURE_BYTES),
+        failureLength: IntArray = IntArray(1),
+    ): MediaNative.MomentsMediaJob? = withContext(Dispatchers.IO) {
+        lifetime.read {
+            check(!closed.get()) { "Session closed" }
+            val raw = MediaNative.prepareMomentsMedia(handle, control, failure, failureLength)
+            if (raw == 0L) null else MediaNative.MomentsMediaJob(raw)
+        }
+    }
+
+    /**
+     * Consume a prepared job into an empty, exclusively owned private file.
+     * Blocking JNI entry point for hosts that install a cancellation handler and
+     * cancel the [transfer] from another thread (see InboxController).
+     */
+    internal fun momentsMediaJobIntoBlocking(
+        job: MediaNative.MomentsMediaJob,
+        fd: Int,
+        transfer: MediaNative.Transfer,
+    ): ByteArray? {
+        val raw = job.raw.get()
+        check(raw != 0L) { "Moments media job already released" }
+        return MediaNative.momentsMediaJobInto(raw, fd, transfer.id)
+    }
+
+    /** Consume a prepared job into an empty, exclusively owned private file. */
+    internal suspend fun momentsMediaJobInto(
+        job: MediaNative.MomentsMediaJob,
+        fd: Int,
+        transfer: MediaNative.Transfer,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        momentsMediaJobIntoBlocking(job, fd, transfer)
+    }
+
+    /**
+     * Subscribe this foreground generation to local wake signals. The listener
+     * must expose `fun onPushWake()` and must not call back into the bridge.
+     * Pass null to remove the registration; the handle stays live under the
+     * lifetime read lock so the native context cannot outlive the session.
+     */
+    internal fun setPushWake(generation: Long, listener: Any?): Boolean = lifetime.read {
+        if (closed.get()) return@read false
+        XmNative.setPushWake(handle, generation, listener)
+    }
+
+    /** Reproject stored authenticated commands locally without network access. */
+    internal suspend fun reprojectDeferred(commands: ByteArray, account: String): ByteArray? =
         withContext(Dispatchers.IO) {
             lifetime.read {
-                check(!closed.get()) { "Session closed" }
-                val raw = CallNative.videoStreamOpen(handle, control)
-                if (raw == 0L) null else CallNative.VideoStreamHandle(raw)
+                if (closed.get()) return@read null
+                XmNative.reprojectDeferred(commands, account)
             }
         }
 
@@ -381,6 +454,8 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         lifetime.read { XmNative.sessionCancel(handle) }
         cleanup.execute {
             lifetime.write {
+                // A wake context must never outlive the session scope it belongs to.
+                XmNative.releasePushWake(handle)
                 XmNative.sessionFree(handle)
                 handle = 0
             }
@@ -388,6 +463,19 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
     }
 
     companion object {
+        /** Must match VIDEO_STREAM_ERROR_MAX in call_bridge.c. */
+        internal const val VIDEO_STREAM_ERROR_BYTES = 256
+        /** Must match the 4096-byte refusal bound in media_bridge.c. */
+        internal const val MOMENTS_FAILURE_BYTES = 4096
+
+        /** Resolve only compiled bootstrap names; opens no session or network. */
+        fun prepareDirectProfile(account: String): ByteArray? =
+            XmNative.prepareDirectProfile(account)
+
+        /** Validate a stored bootstrap profile without touching vault/network. */
+        fun isDirectProfile(profile: ByteArray): Boolean =
+            XmNative.isDirectProfile(profile)
+
         private val cleanup = Executors.newSingleThreadExecutor { task ->
             Thread(task, "litetalk-session-cleanup").apply { isDaemon = true }
         }

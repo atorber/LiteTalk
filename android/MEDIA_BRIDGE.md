@@ -48,7 +48,7 @@ Protocol evidence: session_ffi.rs structs at 511..605, read_result at 1654, file
 
 ## Unsupported paths
 
-No media sending, credential export/copy, new session, Channels, sticker download or Moments prepared-media job API is exposed. iOS Moments first admits a frozen XMMomentsMediaJob on the session queue and then downloads via that owned job on another queue. That ownership/admission contract must be implemented before advertising Android Moments downloads. This bridge does not fake support through the general session JSON call.
+No media sending, credential export/copy, new session, Channels or sticker download API is exposed. Moments prepared-media jobs are exposed as the same two-phase contract iOS uses: `prepareMomentsMedia` admits a frozen one-shot `MomentsMediaJob` on the session queue while the borrowed session lifetime lock is held, then `momentsMediaJobInto` downloads into an owned private file without holding a session pointer. The host validates the bounded refusal envelope and the `verifiedFile` receipt (`MomentsMediaReceipt`), frees the job exactly once (`MomentsMediaJob.close`), and keeps the Transfer live through the download. This bridge does not fake support through the general session JSON call.
 
 ## Validation
 

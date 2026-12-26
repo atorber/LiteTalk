@@ -90,6 +90,13 @@ typedef struct XMVideoStream XMVideoStream;
 extern XMVideoStream *xm_session_open_video_stream(const XMNativeSession *owner,
                                                    const uint8_t *input, size_t len,
                                                    const XMFileTransfer *signal);
+// Same open, but writes a sanitized stage:detail reason into err_buf instead of
+// failing silently. err_len receives the byte count; both may be null.
+extern XMVideoStream *xm_session_open_video_stream_detail(const XMNativeSession *owner,
+                                                          const uint8_t *input, size_t len,
+                                                          const XMFileTransfer *signal,
+                                                          uint8_t *err_buf, size_t err_cap,
+                                                          size_t *err_len);
 extern uint64_t xm_video_stream_length(const XMVideoStream *stream);
 extern uint8_t xm_video_stream_format(const XMVideoStream *stream);
 extern size_t xm_video_stream_read(const XMVideoStream *stream, uint64_t offset,
@@ -388,20 +395,41 @@ CALL_JNI(jboolean, videoCameraSendFrame)(JNIEnv *env, jclass clazz, jlong port,
 
 // --- Video stream ---
 
-CALL_JNI(jlong, videoStreamOpen)(JNIEnv *env, jclass clazz, jlong session, jbyteArray control) {
+// Rust requires a live signal for BOTH open and every read: it never retains the
+// pointer, it re-checks the flag on each call. Passing NULL here made every open
+// fail with "signal: missing", so this now takes the host's Transfer slot and
+// borrows it (repeatable, refcounted) rather than consuming the one-shot slot.
+// [error_out] receives the sanitized stage:detail reason when open returns 0.
+#define VIDEO_STREAM_ERROR_MAX 256
+
+CALL_JNI(jlong, videoStreamOpen)(JNIEnv *env, jclass clazz, jlong session,
+                                 jbyteArray control, jlong transfer, jbyteArray error_out) {
   (void)clazz;
   if (session == 0 || control == NULL) return 0;
   jsize len = (*env)->GetArrayLength(env, control);
   if (len <= 0 || len > 2 * 1024 * 1024) return 0;
+  XMFileTransfer *signal = xm_transfer_slot_borrow(transfer);
+  if (signal == NULL) return 0;
   uint8_t *buf = (uint8_t *)malloc((size_t)len);
-  if (buf == NULL) return 0;
+  if (buf == NULL) {
+    xm_transfer_slot_unborrow(transfer);
+    return 0;
+  }
   (*env)->GetByteArrayRegion(env, control, 0, len, (jbyte *)buf);
+  uint8_t err[VIDEO_STREAM_ERROR_MAX];
+  size_t err_len = 0;
   XMVideoStream *stream = NULL;
   if (!(*env)->ExceptionCheck(env)) {
-    stream = xm_session_open_video_stream(
-        (const XMNativeSession *)(intptr_t)session, buf, (size_t)len, NULL);
+    stream = xm_session_open_video_stream_detail(
+        (const XMNativeSession *)(intptr_t)session, buf, (size_t)len, signal,
+        err, sizeof(err), &err_len);
   }
   free(buf);
+  xm_transfer_slot_unborrow(transfer);
+  if (error_out != NULL && err_len > 0 &&
+      (*env)->GetArrayLength(env, error_out) >= (jsize)err_len) {
+    (*env)->SetByteArrayRegion(env, error_out, 0, (jsize)err_len, (const jbyte *)err);
+  }
   return (jlong)(intptr_t)stream;
 }
 
@@ -420,13 +448,19 @@ CALL_JNI(jint, videoStreamFormat)(JNIEnv *env, jclass clazz, jlong stream) {
 }
 
 CALL_JNI(jbyteArray, videoStreamRead)(JNIEnv *env, jclass clazz,
-                                      jlong stream, jlong offset, jint length) {
+                                      jlong stream, jlong offset, jint length,
+                                      jlong transfer) {
   (void)clazz;
   if (stream == 0 || offset < 0 || length <= 0 || length > 512 * 1024) return NULL;
+  XMFileTransfer *signal = xm_transfer_slot_borrow(transfer);
+  if (signal == NULL) return NULL;
   uint8_t *buf = (uint8_t *)malloc((size_t)length);
-  if (buf == NULL) return NULL;
+  if (buf == NULL) {
+    xm_transfer_slot_unborrow(transfer);
+    return NULL;
+  }
   size_t got = xm_video_stream_read(
-      (const XMVideoStream *)(intptr_t)stream, (uint64_t)offset, buf, (size_t)length, NULL);
+      (const XMVideoStream *)(intptr_t)stream, (uint64_t)offset, buf, (size_t)length, signal);
   jbyteArray out = NULL;
   if (got > 0 && got <= (size_t)length) {
     out = (*env)->NewByteArray(env, (jsize)got);
@@ -435,6 +469,7 @@ CALL_JNI(jbyteArray, videoStreamRead)(JNIEnv *env, jclass clazz,
     }
   }
   free(buf);
+  xm_transfer_slot_unborrow(transfer);
   return out;
 }
 

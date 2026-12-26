@@ -29,6 +29,17 @@ extern XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *, con
 extern XMNativeReply xm_session_fetch_picture_preview(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
 extern XMNativeReply xm_session_fetch_voice(const XMNativeSession *, const uint8_t *, size_t, const XMFileTransfer *);
 
+/* Moments streaming preparation (mirrors iOS SpecializedOperations.stream).
+ * prepare freezes a one-shot media capability on the account queue; the job then
+ * downloads into a private file WITHOUT holding a session pointer, so a big video
+ * no longer needs its bytes resident on the Kotlin heap. */
+typedef struct XMMomentsMediaJob XMMomentsMediaJob;
+extern XMMomentsMediaJob *xm_session_prepare_moments_media(
+    const XMNativeSession *, const uint8_t *, size_t, XMNativeReply *failure);
+extern XMNativeReply xm_moments_media_job_into(
+    const XMMomentsMediaJob *, int32_t fd, const XMFileTransfer *transfer);
+extern void xm_moments_media_job_free(XMMomentsMediaJob *);
+
 #define MEDIA_JNI(ret, name) JNIEXPORT ret JNICALL Java_dev_agentwechat_litetalk_native_MediaNative_##name
 #define MEDIA_CONTROL_MAX (2 * 1024 * 1024)
 #define MEDIA_PREVIEW_MAX (2 * 1024 * 1024)
@@ -36,7 +47,9 @@ extern XMNativeReply xm_session_fetch_voice(const XMNativeSession *, const uint8
 #define MEDIA_SLOTS 64
 // IDs are never pointers and never reused, including after close. One download
 // per transfer; cancel/progress can run concurrently, free cannot race a borrow.
-typedef struct { jlong id; XMFileTransfer *pointer; int busy; int closing; int used; } MediaSlot;
+// `borrows` counts repeatable holders (the video stream reads its signal once per
+// window), `busy` marks the single one-shot fetch, and `used` forbids a second one.
+typedef struct { jlong id; XMFileTransfer *pointer; int busy; int closing; int used; int borrows; } MediaSlot;
 static pthread_mutex_t media_lock = PTHREAD_MUTEX_INITIALIZER;
 static MediaSlot media_slots[MEDIA_SLOTS];
 static jlong media_next_id = 1;
@@ -50,6 +63,11 @@ static void media_clear(MediaSlot *slot) {
     xm_file_transfer_free(slot->pointer);
     *slot = (MediaSlot){0};
 }
+
+/* A slot may be freed only once nothing holds it: no fetch in flight, no borrow. */
+static int media_idle(const MediaSlot *slot) {
+    return !slot->busy && slot->borrows == 0;
+}
 MEDIA_JNI(jlong, transferNew)(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     jlong id = 0;
@@ -60,7 +78,7 @@ MEDIA_JNI(jlong, transferNew)(JNIEnv *env, jclass cls) {
             XMFileTransfer *pointer = xm_file_transfer_new();
             if (pointer != NULL) {
                 id = media_next_id++;
-                media_slots[i] = (MediaSlot){id, pointer, 0, 0, 0};
+                media_slots[i] = (MediaSlot){id, pointer, 0, 0, 0, 0};
             }
             break;
         }
@@ -92,7 +110,7 @@ MEDIA_JNI(void, transferClose)(JNIEnv *env, jclass cls, jlong id) {
     if (slot != NULL) {
         xm_file_transfer_cancel(slot->pointer);
         slot->closing = 1;
-        if (!slot->busy) media_clear(slot);
+        if (media_idle(slot)) media_clear(slot);
     }
     pthread_mutex_unlock(&media_lock);
 }
@@ -113,7 +131,31 @@ static void media_release(jlong id) {
     MediaSlot *slot = media_find(id);
     if (slot != NULL) {
         slot->busy = 0;
-        if (slot->closing) media_clear(slot);
+        if (slot->closing && media_idle(slot)) media_clear(slot);
+    }
+    pthread_mutex_unlock(&media_lock);
+}
+/* Repeatable, refcounted hold for handles that keep one signal across many calls.
+ * Unlike media_acquire it does not consume the slot, so a stream may read window
+ * after window with the same signal. A closing slot is refused, and the pointer is
+ * only freed once the last borrow is gone. */
+static XMFileTransfer *media_borrow(jlong id) {
+    XMFileTransfer *pointer = NULL;
+    pthread_mutex_lock(&media_lock);
+    MediaSlot *slot = media_find(id);
+    if (slot != NULL && !slot->closing && slot->pointer != NULL) {
+        slot->borrows++;
+        pointer = slot->pointer;
+    }
+    pthread_mutex_unlock(&media_lock);
+    return pointer;
+}
+static void media_unborrow(jlong id) {
+    pthread_mutex_lock(&media_lock);
+    MediaSlot *slot = media_find(id);
+    if (slot != NULL && slot->borrows > 0) {
+        slot->borrows--;
+        if (slot->closing && media_idle(slot)) media_clear(slot);
     }
     pthread_mutex_unlock(&media_lock);
 }
@@ -122,6 +164,12 @@ XMFileTransfer *xm_transfer_slot_acquire(jlong id) {
 }
 void xm_transfer_slot_release(jlong id) {
     media_release(id);
+}
+XMFileTransfer *xm_transfer_slot_borrow(jlong id) {
+    return media_borrow(id);
+}
+void xm_transfer_slot_unborrow(jlong id) {
+    media_unborrow(id);
 }
 static uint8_t *media_control(JNIEnv *env, jbyteArray input, size_t *len) {
     if (input == NULL) return NULL;
@@ -242,4 +290,72 @@ MEDIA_JNI(jboolean, forwardSourceEligible)(JNIEnv *env, jclass cls, jbyteArray c
     uint8_t ok = xm_forward_source_eligible(bytes, len);
     free(bytes);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+/* --- Moments streaming preparation ---
+ *
+ * prepareMomentsMedia returns a job handle, or 0 with [failure] holding the Rust
+ * refusal envelope (1..4096 bytes) when admission itself was refused. The host
+ * MUST free that envelope's bytes exactly once: this function does it for the
+ * Kotlin side by copying into the out array and freeing the native reply, so the
+ * host never sees a borrowed pointer.
+ *
+ * momentsMediaJobInto consumes the job into an empty, exclusively owned private
+ * file and returns a small JSON receipt. The job permits ONE invocation; the host
+ * frees it afterwards with momentsMediaJobFree. A job that is never consumed must
+ * still be freed, otherwise its frozen source and account lease leak.
+ */
+MEDIA_JNI(jlong, prepareMomentsMedia)(JNIEnv *env, jclass cls, jlong session,
+    jbyteArray control, jbyteArray failure_out, jintArray failure_len_out) {
+    (void)cls;
+    if (failure_len_out != NULL && (*env)->GetArrayLength(env, failure_len_out) > 0) {
+        jint zero = 0;
+        (*env)->SetIntArrayRegion(env, failure_len_out, 0, 1, &zero);
+    }
+    if (session == 0) return 0;
+    size_t len = 0;
+    uint8_t *bytes = media_control(env, control, &len);
+    if (bytes == NULL) return 0;
+    XMNativeReply failure = {NULL, 0};
+    XMMomentsMediaJob *job = xm_session_prepare_moments_media(
+        (const XMNativeSession *)(intptr_t)session, bytes, len, &failure);
+    free(bytes);
+    /* Copy a refusal out for the host, then release the native reply either way.
+     * The length is reported separately because the JSON envelope contains no
+     * terminator the host could scan for. */
+    if (failure_out != NULL && failure.bytes != NULL && failure.len > 0 &&
+        failure.len <= 4096 && (*env)->GetArrayLength(env, failure_out) >= (jsize)failure.len) {
+        (*env)->SetByteArrayRegion(env, failure_out, 0, (jsize)failure.len,
+                                   (const jbyte *)failure.bytes);
+        if (failure_len_out != NULL && (*env)->GetArrayLength(env, failure_len_out) > 0) {
+            jint written = (jint)failure.len;
+            (*env)->SetIntArrayRegion(env, failure_len_out, 0, 1, &written);
+        }
+    }
+    xm_session_reply_free(failure);
+    return (jlong)(intptr_t)job;
+}
+
+MEDIA_JNI(jbyteArray, momentsMediaJobInto)(JNIEnv *env, jclass cls, jlong job,
+    jint fd, jlong transfer) {
+    (void)cls;
+    if (job == 0) return NULL;
+    int copy = media_destination(fd);
+    if (copy < 0) return NULL;
+    XMFileTransfer *signal = media_acquire(transfer);
+    if (signal == NULL) {
+        close(copy);
+        return NULL;
+    }
+    XMNativeReply reply = xm_moments_media_job_into(
+        (const XMMomentsMediaJob *)(intptr_t)job, copy, signal);
+    close(copy);
+    media_release(transfer);
+    return media_reply(env, reply, 4096);
+}
+
+MEDIA_JNI(void, momentsMediaJobFree)(JNIEnv *env, jclass cls, jlong job) {
+    (void)env;
+    (void)cls;
+    if (job != 0) xm_moments_media_job_free((XMMomentsMediaJob *)(intptr_t)job);
 }

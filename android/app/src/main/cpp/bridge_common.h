@@ -15,9 +15,16 @@ typedef struct {
 
 extern void xm_session_reply_free(XMNativeReply reply);
 
-/* Shared bounded, thread-safe XMFileTransfer slot registry owned by media_bridge.c. */
+/* Shared bounded, thread-safe XMFileTransfer slot registry owned by media_bridge.c.
+ * acquire/release is ONE-SHOT per slot: a slot admits a single fetch, which is what
+ * every download ABI needs. borrow/unborrow is REPEATABLE and refcounted; it exists
+ * for handles that keep one signal live across many calls (the video stream reads
+ * its signal on every window). Both refuse a closing slot and free it only once the
+ * last holder is gone. */
 XMFileTransfer *xm_transfer_slot_acquire(jlong id);
 void xm_transfer_slot_release(jlong id);
+XMFileTransfer *xm_transfer_slot_borrow(jlong id);
+void xm_transfer_slot_unborrow(jlong id);
 
 static inline jbyteArray xm_reply_to_jbyte_array(
     JNIEnv *env, XMNativeReply reply, size_t max_bytes

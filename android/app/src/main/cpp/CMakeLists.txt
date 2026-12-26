@@ -18,4 +18,4 @@ add_library(xiaomei SHARED jni_bridge.c media_bridge.c call_bridge.c upload_push
 # diagnostics available to the JNI layer.
 target_link_libraries(xiaomei "${RUST_STATICLIB}" dl m log)
 
-target_link_options(xiaomei PRIVATE -Wl,--build-id=sha1)
+target_link_options(xiaomei PRIVATE -Wl,--build-id=sha1 -Wl,--no-undefined)

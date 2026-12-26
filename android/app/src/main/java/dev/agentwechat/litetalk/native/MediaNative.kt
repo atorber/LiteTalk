@@ -29,7 +29,13 @@ import java.util.concurrent.atomic.AtomicLong
  * from its cancellation handler, retain the Transfer through JNI completion,
  * and check cancellation again before exposing a file/preview. Cancel is scoped
  * to this transfer and observed at Rust checkpoints; close does not join it.
- * Moments prepared jobs, Channels, stickers and media sending are not exposed.
+ *
+ * Moments prepared jobs ARE exposed, as the two-phase streaming path iOS uses:
+ * prepareMomentsMedia freezes the source on the account queue and returns a job
+ * handle; momentsMediaJobInto then downloads into a private file without holding
+ * a session pointer, so a large video never needs its bytes on the Kotlin heap.
+ * A job permits ONE into() call and must be freed exactly once afterwards, whether
+ * it was consumed or not. Channels, stickers and media sending are not exposed.
  */
 internal object MediaNative {
     init { System.loadLibrary("xiaomei") }
@@ -57,6 +63,20 @@ internal object MediaNative {
         fun cancel() { transferCancel(current.get()) }
         fun progress(): Progress = Progress(transferProgress(current.get()).toULong())
         override fun close() { transferClose(current.getAndSet(0)) }
+    }
+
+    /**
+     * A frozen, one-shot Moments media capability. It holds no session pointer, so
+     * the download runs without the session lock. Close it exactly once, whether it
+     * was consumed or not; a job permits a single [momentsMediaJobInto] call.
+     */
+    class MomentsMediaJob internal constructor(handle: Long) : AutoCloseable {
+        internal val raw = AtomicLong(handle)
+        val isOpen: Boolean get() = raw.get() != 0L
+        override fun close() {
+            val h = raw.getAndSet(0L)
+            if (h != 0L) momentsMediaJobFree(h)
+        }
     }
 
     /** Rust packs stage in bits 56..63 and byte progress in bits 0..55. */
@@ -88,6 +108,30 @@ internal object MediaNative {
     @JvmStatic external fun fetchPreview(
         session: Long, control: ByteArray, transfer: Long, kind: Int, maximum: Int
     ): ByteArray?
+
+    /**
+     * Freeze a Moments media slot for [control]. Returns a job handle, or 0 when
+     * admission was refused. On refusal [failure] receives the Rust JSON refusal
+     * envelope and [failureLength][0] its byte count (the envelope has no
+     * terminator to scan for). [failure] must be at least 4096 bytes; the native
+     * reply is released for you, so nothing borrowed crosses the boundary.
+     * Must run under the borrowed session's lifetime read lock, off the UI thread.
+     */
+    @JvmStatic
+    external fun prepareMomentsMedia(
+        session: Long, control: ByteArray, failure: ByteArray, failureLength: IntArray,
+    ): Long
+
+    /**
+     * Consume a prepared job into an empty, exclusively owned private file and
+     * return its small JSON receipt (or a JSON error envelope). A job permits one
+     * invocation only. Free the job afterwards with [momentsMediaJobFree].
+     */
+    @JvmStatic
+    external fun momentsMediaJobInto(job: Long, fd: Int, transfer: Long): ByteArray?
+
+    /** Release an unused or completed job. Null handles are ignored. */
+    @JvmStatic external fun momentsMediaJobFree(job: Long)
 
     /** Pure local admission. Preserve return bits with .toULong(). */
     @JvmStatic external fun offer(control: ByteArray, original: Boolean): Long

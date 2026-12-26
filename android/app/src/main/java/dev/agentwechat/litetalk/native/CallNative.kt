@@ -159,8 +159,16 @@ internal object CallNative {
         }
     }
 
-    class VideoStreamHandle internal constructor(handle: Long) : AutoCloseable {
+    /**
+     * An opened video stream. Rust never retains the signal pointer and re-checks it
+     * on every read, so [signal] must stay open for the whole lifetime of this
+     * handle: closing the Transfer revokes the stream and reads then return null.
+     * Reads are serialized by the owner; the exclusive output buffer holds [length]
+     * bytes and no partial output is produced on error.
+     */
+    class VideoStreamHandle internal constructor(handle: Long, private val signal: Long) : AutoCloseable {
         private val raw = AtomicLong(handle)
+        val isOpen: Boolean get() = raw.get() != 0L
         val length: Long
             get() {
                 val h = raw.get()
@@ -174,7 +182,7 @@ internal object CallNative {
 
         fun read(offset: Long, length: Int): ByteArray? {
             val h = raw.get()
-            return if (h == 0L) null else videoStreamRead(h, offset, length)
+            return if (h == 0L) null else videoStreamRead(h, offset, length, signal)
         }
 
         override fun close() {
@@ -260,10 +268,21 @@ internal object CallNative {
     @JvmStatic external fun videoCameraSentPackets(port: Long): Long
     @JvmStatic external fun videoCameraSendFrame(port: Long, gen: Int, captureMs: Int, data: ByteArray): Boolean
 
-    @JvmStatic external fun videoStreamOpen(session: Long, control: ByteArray): Long
+    /**
+     * Open a foreground video stream. [transfer] is a MediaNative.Transfer slot ID;
+     * Rust requires a live signal for open and for every later read. When open
+     * returns 0, [error] receives a sanitized `stage: detail` reason (no URL, body,
+     * cookie or socket address), so a failure is diagnosable instead of silent.
+     * [error] must be at least 256 bytes.
+     */
+    @JvmStatic
+    external fun videoStreamOpen(
+        session: Long, control: ByteArray, transfer: Long, error: ByteArray,
+    ): Long
     @JvmStatic external fun videoStreamLength(stream: Long): Long
     @JvmStatic external fun videoStreamFormat(stream: Long): Int
-    @JvmStatic external fun videoStreamRead(stream: Long, offset: Long, length: Int): ByteArray?
+    @JvmStatic
+    external fun videoStreamRead(stream: Long, offset: Long, length: Int, transfer: Long): ByteArray?
     @JvmStatic external fun videoStreamFree(stream: Long)
 
     @JvmStatic external fun createAudioPreview(): Long
