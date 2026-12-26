@@ -91,7 +91,7 @@ internal fun PaymentActionDialog(
 ) {
     when (target.kind) {
         PaymentCardKind.RED_PACKET -> RedPacketDialog(target, account, call, onDismiss)
-        PaymentCardKind.TRANSFER -> TransferDialog(target, call, onDismiss)
+        PaymentCardKind.TRANSFER -> TransferDialog(target, account, call, onDismiss)
         PaymentCardKind.GROUP_AA -> GroupAADialog(target, call, onDismiss)
         PaymentCardKind.UNKNOWN -> PyDialog(
             title = target.title,
@@ -131,10 +131,35 @@ private fun RedPacketDialog(
     var records by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    var journalState by remember(target.messageId) {
+        mutableStateOf(PaymentActionJournal.state(context, account, "red_packet_open", target.peer, target.messageId))
+    }
+    var journalNote by remember(target.messageId) {
+        mutableStateOf(PaymentActionJournal.note(context, account, "red_packet_open", target.peer, target.messageId))
+    }
+
     fun sendCommand(command: JSONObject) {
         if (target.packetBase64.isBlank()) {
             error = "该消息缺少原始协议数据包，无法执行在线红包操作。"
             return
+        }
+        val kind = command.optString("kind")
+        if (kind == "open") {
+            val admitted = PaymentActionJournal.markInFlight(
+                context,
+                account,
+                "red_packet_open",
+                target.peer,
+                target.messageId,
+                "红包拆开请求已提交",
+            )
+            if (!admitted) {
+                journalState = PaymentActionJournal.state(context, account, "red_packet_open", target.peer, target.messageId)
+                journalNote = PaymentActionJournal.note(context, account, "red_packet_open", target.peer, target.messageId)
+                error = "本地防重放账本已记录过该红包的领取请求，请点击「查看领取详情」核对结果。"
+                return
+            }
+            journalState = PaymentActionJournal.State.IN_FLIGHT
         }
         scope.launch {
             busy = true
@@ -151,6 +176,10 @@ private fun RedPacketDialog(
                     .put("command", command)
                 val reply = call(req)
                 if (reply.optString("kind") == "error") {
+                    if (kind == "open") {
+                        PaymentActionJournal.clearInFlight(context, account, "red_packet_open", target.peer, target.messageId)
+                        journalState = PaymentActionJournal.State.NONE
+                    }
                     error = reply.optString("message").ifBlank { "红包请求失败" }
                 } else {
                     val data = reply.optJSONObject("redPacket") ?: reply
@@ -170,13 +199,30 @@ private fun RedPacketDialog(
                             else -> "状态待核对"
                         }
                     }
+                    if (kind == "open" || outcome == "opened" || outcome == "settled") {
+                        PaymentActionJournal.markSettled(
+                            context,
+                            account,
+                            "red_packet_open",
+                            target.peer,
+                            target.messageId,
+                            statusText,
+                        )
+                        journalState = PaymentActionJournal.State.SETTLED
+                        journalNote = statusText
+                    }
                     canViewDetail = data.optBoolean("canViewDetail", canViewDetail)
                     val recArr = data.optJSONArray("records")
                     if (recArr != null) {
                         records = List(recArr.length()) { i -> recArr.getJSONObject(i) }
                     }
                 }
-            }.onFailure { error = it.message ?: "请求异常" }
+            }.onFailure {
+                if (kind == "open") {
+                    journalNote = "拆开结果待核对，已锁定防重放，请先查看领取详情"
+                }
+                error = it.message ?: "请求异常"
+            }
             busy = false
         }
     }
@@ -191,7 +237,7 @@ private fun RedPacketDialog(
         size = PyDialogSize.Md,
         actions = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                if (outcome == "available") {
+                if (outcome == "available" && journalState == PaymentActionJournal.State.NONE) {
                     PyPrimaryButton(
                         text = if (busy) "拆开中…" else "拆开红包",
                         enabled = !busy,
@@ -199,7 +245,7 @@ private fun RedPacketDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (canViewDetail) {
+                if (canViewDetail || journalState != PaymentActionJournal.State.NONE) {
                     PySecondaryButton(
                         text = "查看领取详情",
                         enabled = !busy,
@@ -217,6 +263,9 @@ private fun RedPacketDialog(
         ) {
             Text(wishing, style = type.headline, color = colors.primaryText)
             Text(statusText, style = type.subheadline, color = colors.secondaryText)
+            if (journalState != PaymentActionJournal.State.NONE && !journalNote.isNullOrBlank()) {
+                Text("防重放账本：$journalNote", style = type.caption, color = colors.tertiaryText)
+            }
             if (busy) {
                 CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(22.dp))
             }
@@ -247,6 +296,7 @@ private fun RedPacketDialog(
 @Composable
 private fun TransferDialog(
     target: PaymentCardTarget,
+    account: String,
     call: suspend (JSONObject) -> JSONObject,
     onDismiss: () -> Unit,
 ) {
@@ -262,6 +312,12 @@ private fun TransferDialog(
     var canRefund by remember { mutableStateOf(false) }
     var confirmRefund by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var journalState by remember(target.messageId) {
+        mutableStateOf(PaymentActionJournal.state(context, account, "transfer_settle", target.peer, target.messageId))
+    }
+    var journalNote by remember(target.messageId) {
+        mutableStateOf(PaymentActionJournal.note(context, account, "transfer_settle", target.peer, target.messageId))
+    }
 
     fun queryStatus() {
         if (target.packetBase64.isBlank()) {
@@ -291,6 +347,11 @@ private fun TransferDialog(
                     feeText = data.optString("feeDesc").ifBlank { data.optString("amount").ifBlank { feeText } }
                     canAccept = data.optBoolean("canConfirm", data.optBoolean("can_confirm", false))
                     canRefund = data.optBoolean("canRefund", data.optBoolean("can_refund", false))
+                    if (!canAccept && !canRefund && journalState == PaymentActionJournal.State.IN_FLIGHT) {
+                        PaymentActionJournal.markSettled(context, account, "transfer_settle", target.peer, target.messageId, statusDesc)
+                        journalState = PaymentActionJournal.State.SETTLED
+                        journalNote = statusDesc
+                    }
                 }
             }.onFailure { error = it.message ?: "查询异常" }
             busy = false
@@ -298,6 +359,23 @@ private fun TransferDialog(
     }
 
     fun performAction(op: String) {
+        val label = if (op == "refund") "退还转账已提交" else "确认收款已提交"
+        val admitted = PaymentActionJournal.markInFlight(
+            context,
+            account,
+            "transfer_settle",
+            target.peer,
+            target.messageId,
+            label,
+        )
+        if (!admitted) {
+            journalState = PaymentActionJournal.state(context, account, "transfer_settle", target.peer, target.messageId)
+            journalNote = PaymentActionJournal.note(context, account, "transfer_settle", target.peer, target.messageId)
+            error = "本地防重放账本已记录过该笔转账的收款/退还操作，请点击「刷新状态」核对最新结果。"
+            return
+        }
+        journalState = PaymentActionJournal.State.IN_FLIGHT
+        journalNote = label
         scope.launch {
             busy = true
             error = null
@@ -313,12 +391,22 @@ private fun TransferDialog(
                         .put("signing_key", signingKey),
                 )
                 if (reply.optString("kind") == "error") {
+                    PaymentActionJournal.clearInFlight(context, account, "transfer_settle", target.peer, target.messageId)
+                    journalState = PaymentActionJournal.State.NONE
+                    journalNote = null
                     error = reply.optString("message").ifBlank { "操作失败" }
                 } else {
+                    val settledText = if (op == "refund") "已提交退还" else "已确认收款"
+                    PaymentActionJournal.markSettled(context, account, "transfer_settle", target.peer, target.messageId, settledText)
+                    journalState = PaymentActionJournal.State.SETTLED
+                    journalNote = settledText
                     confirmRefund = false
                     queryStatus()
                 }
-            }.onFailure { error = it.message ?: "操作异常" }
+            }.onFailure {
+                journalNote = "结果待核对，已锁定防重放，请先点击刷新状态"
+                error = it.message ?: "操作异常"
+            }
             busy = false
         }
     }
@@ -331,7 +419,7 @@ private fun TransferDialog(
         size = PyDialogSize.Sm,
         actions = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                if (canAccept) {
+                if (canAccept && journalState == PaymentActionJournal.State.NONE) {
                     PyPrimaryButton(
                         text = if (busy) "处理中…" else "确认收款",
                         enabled = !busy,
@@ -339,7 +427,7 @@ private fun TransferDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (canRefund) {
+                if (canRefund && journalState == PaymentActionJournal.State.NONE) {
                     PySecondaryButton(
                         text = if (confirmRefund) "再次点击确认立即退还" else "退还转账",
                         enabled = !busy,
@@ -360,6 +448,9 @@ private fun TransferDialog(
             }
             Text(target.title, style = type.body, color = colors.primaryText)
             Text(statusDesc, style = type.subheadline, color = colors.secondaryText)
+            if (journalState != PaymentActionJournal.State.NONE && !journalNote.isNullOrBlank()) {
+                Text("防重放账本：$journalNote", style = type.caption, color = colors.tertiaryText)
+            }
             if (busy) CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(22.dp))
             error?.let { Text(it, style = type.footnote, color = colors.destructive) }
         }

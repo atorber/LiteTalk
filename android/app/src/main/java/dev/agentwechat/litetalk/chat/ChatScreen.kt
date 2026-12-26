@@ -41,12 +41,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -300,8 +298,6 @@ internal fun ChatScreen(
     val selecting = selection != null
     // 待发引用（网页端 PendingQuote）：发送成功后清空，取消时丢弃。
     var pendingQuote by remember(threadId) { mutableStateOf<QuoteTarget?>(null) }
-    var partialQuoteRowID by remember(threadId) { mutableStateOf<String?>(null) }
-    var showChatRecordFavorite by remember(threadId) { mutableStateOf(false) }
     val composerFocus = remember(threadId) { FocusRequester() }
     LaunchedEffect(pendingQuote) {
         if (pendingQuote != null) {
@@ -901,11 +897,6 @@ internal fun ChatScreen(
                         selection = null
                     }
                 },
-                onSaveLocal = if (!actionHost?.account.isNullOrBlank() && selectedRows.isNotEmpty()) {
-                    { showChatRecordFavorite = true }
-                } else {
-                    null
-                },
             )
         } else {
             Column(Modifier.fillMaxWidth().background(colors.cardBackground)) {
@@ -1045,10 +1036,6 @@ internal fun ChatScreen(
                 onReply = {
                     pendingQuote = quoteTargetOf(sheetRow, threadId, actionHost?.account)
                     quotedJumpID = null
-                    sheetRowID = null
-                },
-                onPartialReply = {
-                    partialQuoteRowID = sheetRow.id
                     sheetRowID = null
                 },
                 onFavorite = {
@@ -1310,48 +1297,6 @@ internal fun ChatScreen(
         )
     }
 
-    partialQuoteRowID?.let { targetID ->
-        val targetRow = messages.firstOrNull { it.id == targetID }
-        if (targetRow == null) {
-            partialQuoteRowID = null
-        } else {
-            PartialQuotePickerDialog(
-                fullText = targetRow.body,
-                onDismiss = { partialQuoteRowID = null },
-                onConfirm = { selected ->
-                    val base = quoteTargetOf(targetRow, threadId, actionHost?.account)
-                    if (base != null && selected.isNotEmpty() && selected != base.body && base.body.contains(selected)) {
-                        pendingQuote = base.copy(partialText = selected)
-                        quotedJumpID = null
-                    }
-                    partialQuoteRowID = null
-                },
-            )
-        }
-    }
-
-    if (showChatRecordFavorite) {
-        val localAccount = actionHost?.account.orEmpty()
-        val chosenIds = selection?.ids?.toSet() ?: emptySet()
-        if (localAccount.isNotBlank() && chosenIds.isNotEmpty()) {
-            dev.agentwechat.litetalk.favorites.local.ChatRecordFavoriteDialog(
-                account = localAccount,
-                threadId = threadId,
-                threadTitle = threadTitle,
-                messages = messages,
-                selectedIds = chosenIds,
-                onDismiss = { showChatRecordFavorite = false },
-                onSaved = {
-                    showChatRecordFavorite = false
-                    selection = null
-                    notice = "已保存到本机收藏"
-                },
-            )
-        } else {
-            showChatRecordFavorite = false
-        }
-    }
-
     if (showSingleChatInfo && !isGroupThread) {
         SingleChatInfoDialog(
             threadId = threadId,
@@ -1483,7 +1428,6 @@ private class ActionSheetCallbacks(
     val onCopy: () -> Unit,
     val onForward: () -> Unit,
     val onReply: () -> Unit,
-    val onPartialReply: () -> Unit = {},
     val onFavorite: () -> Unit,
     val onRecall: () -> Unit,
     val onOpenMedia: () -> Unit,
@@ -1542,9 +1486,6 @@ private fun buildActionSheetItems(
     items += item("复制", copy, icon = PyIcons.copy, onClick = callbacks.onCopy)
     items += item("转发", forward, icon = PyIcons.forward, onClick = callbacks.onForward)
     items += item("引用回复", reply, icon = PyIcons.reply, onClick = callbacks.onReply)
-    if (reply.enabled && row.body.length > 1) {
-        items += item("引用部分文字", reply, icon = PyIcons.reply, onClick = callbacks.onPartialReply)
-    }
     items += item("收藏", favorite, icon = PyIcons.favorites, onClick = callbacks.onFavorite)
     if (row.outgoing) items += item("撤回", recall, icon = PyIcons.undo, onClick = callbacks.onRecall)
     if (hasPreviewAttachment(row)) {
@@ -2593,74 +2534,4 @@ private fun CardFriendRequestDialog(
             }
         }
     }
-}
-
-@Composable
-private fun PartialQuotePickerDialog(
-    fullText: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    val colors = PyTheme.colors
-    var selection by remember(fullText) {
-        mutableStateOf(
-            androidx.compose.ui.text.input.TextFieldValue(
-                text = fullText,
-                selection = androidx.compose.ui.text.TextRange.Zero,
-            ),
-        )
-    }
-    val start = minOf(selection.selection.start, selection.selection.end).coerceIn(0, fullText.length)
-    val end = maxOf(selection.selection.start, selection.selection.end).coerceIn(0, fullText.length)
-    val selected = if (end > start) fullText.substring(start, end) else ""
-    val canConfirm = selected.isNotEmpty() && selected != fullText && fullText.contains(selected)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = colors.cardBackground,
-        titleContentColor = colors.primaryText,
-        textContentColor = colors.primaryText,
-        title = { Text("引用部分文字", style = PyTheme.type.headline) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "拖动光标选中要引用的文字片段（不可为全文）：",
-                    style = PyTheme.type.caption,
-                    color = colors.secondaryText,
-                )
-                OutlinedTextField(
-                    value = selection,
-                    onValueChange = { updated ->
-                        selection = updated.copy(text = fullText)
-                    },
-                    readOnly = true,
-                    minLines = 3,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (selected.isNotEmpty()) {
-                    Text(
-                        text = "已选：${quoteSummary(selected, 80)}",
-                        style = PyTheme.type.caption2,
-                        color = if (canConfirm) colors.accent else colors.secondaryText,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onConfirm(selected) },
-                enabled = canConfirm,
-            ) {
-                Text("引用已选文字")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
-    )
 }

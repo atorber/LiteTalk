@@ -80,7 +80,6 @@ internal class CallController(
 
     private val audioEngine = CallAudioEngine(context)
     private val videoEngine = CallVideoEngine(context)
-    private val ringBackManager = RingBackManager(context, scope, accountId, featureCall)
     private val secureRandom = SecureRandom()
 
     private var pollJob: Job? = null
@@ -172,8 +171,6 @@ internal class CallController(
             callerName = callerName.ifBlank { callerId },
             isVideo = video,
         )
-        ringBackManager.startIncomingRinging(caller = callerId, isGroup = false)
-        ringBackManager.scheduleCacheRefresh()
     }
 
     /**
@@ -292,7 +289,7 @@ internal class CallController(
                 videoEngine.stop()
                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                videoEngine.start(port, enableCamera = session?.isCameraEnabled == true, hd = false)
+                videoEngine.start(port, enableCamera = session?.isCameraEnabled == true)
             }
         }
     }
@@ -384,7 +381,6 @@ internal class CallController(
     fun answerIncomingCall() {
         val current = session ?: return
         if (current.phase != CallPhase.Incoming) return
-        ringBackManager.stopRinging()
         NotificationCenter.cancelCallNotification(context, current.id)
         session = current.copy(phase = CallPhase.Connecting, statusText = "正在接听…")
         scope.launch {
@@ -608,7 +604,7 @@ internal class CallController(
                 videoAttached = true
                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                videoEngine.start(vport, enableCamera = active.isCameraEnabled, hd = !active.isConference)
+                videoEngine.start(vport, enableCamera = active.isCameraEnabled)
                 mediaAttachCount++
             }
         }
@@ -633,7 +629,7 @@ internal class CallController(
                                 videoAttached = true
                                 videoEngine.attachRemoteSurface(pendingRemoteSurface)
                                 videoEngine.attachLocalPreviewSurface(pendingLocalSurface)
-                                videoEngine.start(port, enableCamera = current.isCameraEnabled, hd = false)
+                                videoEngine.start(port, enableCamera = current.isCameraEnabled)
                             }
                         }
                     }
@@ -687,7 +683,6 @@ internal class CallController(
         conferenceGrid = null
         audioEngine.stop()
         videoEngine.stop()
-        ringBackManager.stopRinging()
         audioAttached = false
         videoAttached = false
         inPipMode = false
@@ -695,7 +690,6 @@ internal class CallController(
 
     override fun close() {
         stopMediaAndJobs()
-        ringBackManager.close()
     }
 
     private fun generateCallId(): String {

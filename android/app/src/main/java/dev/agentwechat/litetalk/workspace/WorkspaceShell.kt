@@ -351,7 +351,6 @@ internal fun WorkspaceShell(
                             )
                         }
                         WorkspaceTab.Discover -> DiscoverTabScreen(
-                            ownAccount = saved.account,
                             featureCall = controller::featureCall,
                             momentsContent = { onBack ->
                                 if (state is InboxState.Connected) {
@@ -408,9 +407,6 @@ internal fun WorkspaceShell(
                             accountId = saved.account,
                             accountDisplayName = saved.account,
                             featureCall = controller::featureCall,
-                            onStartCall = { peerId, peerName, video ->
-                                callController.startOutgoingCall(peerId, peerName, video)
-                            },
                             favoritesContent = { onBack ->
                                 if (state is InboxState.Connected) {
                                     key(saved.account, controller.connectionLease) {

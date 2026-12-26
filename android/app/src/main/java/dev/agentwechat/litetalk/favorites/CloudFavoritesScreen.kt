@@ -126,7 +126,6 @@ internal fun CloudFavoritesScreen(
     var editingCloudNote by remember(account) { mutableStateOf(false) }
     var showCreateLinkDialog by remember(account) { mutableStateOf(false) }
     var selectingBatch by remember(account) { mutableStateOf(false) }
-    var managingCatalog by remember(account) { mutableStateOf(false) }
     var selectedIds by remember(account) { mutableStateOf<Set<Long>>(emptySet()) }
     var showBatchTagsDialog by remember(account) { mutableStateOf(false) }
     var draft by remember(account) { mutableStateOf(if (creator.phase == "accepted") "" else creator.entry?.optJSONObject("payload")?.optString("text").orEmpty()) }
@@ -162,15 +161,6 @@ internal fun CloudFavoritesScreen(
         if (selectingBatch) { selectingBatch = false; selectedIds = emptySet(); return }
         state.cancel()
         if (state.selectedId != null) state.closeDetail() else onBack?.invoke()
-    }
-    if (managingCatalog) {
-        FavoriteCatalogScreen(
-            account = account,
-            call = { latestCall(it) },
-            onClose = { managingCatalog = false },
-            modifier = modifier,
-        )
-        return
     }
     if (editingCloudNote && uploadNotePlan != null) {
         CloudNoteEditorScreen(
@@ -292,16 +282,6 @@ internal fun CloudFavoritesScreen(
                         Icon(
                             imageVector = PyIcons.link,
                             contentDescription = "收藏链接",
-                            tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
-                        )
-                    }
-                    IconButton(
-                        enabled = !state.busy && !creator.busy,
-                        onClick = { managingCatalog = true },
-                    ) {
-                        Icon(
-                            imageVector = PyIcons.settings,
-                            contentDescription = "标签目录管理",
                             tint = if (!state.busy && !creator.busy) colors.accent else colors.tertiaryText,
                         )
                     }

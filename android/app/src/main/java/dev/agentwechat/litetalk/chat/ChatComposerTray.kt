@@ -4,9 +4,11 @@ import android.Manifest
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -58,6 +62,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.util.UUID
 import dev.agentwechat.litetalk.native.UploadPushNative
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
@@ -195,15 +200,13 @@ internal fun ChatComposerTray(
                                 prepared.originalTempFile,
                                 prepared.originalByteCount,
                                 prepared.originalSha256,
-                                pendingQuote,
                             )
                         } finally {
                             prepared.originalTempFile.delete()
                         }
                     } else {
-                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds, pendingQuote)
+                        richHost.sendVideo(threadID, prepared.movieBytes, prepared.posterJpeg, prepared.durationSeconds)
                     }
-                    onClearQuote()
                     onNotice(describeUploadReply(reply, if (useOriginal) "原画视频" else "视频"))
                 }
             } catch (_: Throwable) {
@@ -266,8 +269,7 @@ internal fun ChatComposerTray(
                         val reply = richHost.savePreparedSticker.invoke(preparedGif)
                         onNotice(describeUploadReply(reply, "收藏表情"))
                     } else {
-                        val reply = richHost.sendSticker(threadID, preparedGif, pendingQuote)
-                        onClearQuote()
+                        val reply = richHost.sendSticker(threadID, preparedGif)
                         onNotice(describeUploadReply(reply, "自定义表情"))
                     }
                 }
@@ -405,8 +407,7 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在编码并发送语音…"
                                 try {
-                                    val reply = richHost.sendVoice(threadID, pcm, pendingQuote)
-                                    onClearQuote()
+                                    val reply = richHost.sendVoice(threadID, pcm)
                                     onNotice(describeUploadReply(reply, "语音消息"))
                                 } catch (_: Throwable) {
                                     onNotice("语音发送未确认，请稍后重试。")
@@ -426,8 +427,7 @@ internal fun ChatComposerTray(
                             scope.launch {
                                 busyLabel = "正在发送表情…"
                                 try {
-                                    val reply = richHost.sendSticker(threadID, bytes, pendingQuote)
-                                    onClearQuote()
+                                    val reply = richHost.sendSticker(threadID, bytes)
                                     onNotice(describeUploadReply(reply, "表情"))
                                 } catch (_: Throwable) {
                                     onNotice("表情发送失败。")
@@ -848,6 +848,7 @@ private fun VoiceRecorderTray(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StickerPickerTray(
     richHost: ChatRichSendHost,
@@ -862,18 +863,70 @@ private fun StickerPickerTray(
     var selectedTab by remember { mutableStateOf(0) } // 0=内置, 1=收藏, 2=商店
     var savedIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var packs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var installedPacks by remember { mutableStateOf<List<dev.agentwechat.litetalk.emojistore.EmojiStoreLocalPack>>(emptyList()) }
-    var showFullEmojiStore by remember { mutableStateOf(false) }
-    var storeReloadNonce by remember { mutableStateOf(0) }
     var loading by remember { mutableStateOf(false) }
-    val ctx = LocalContext.current
-    val localStore = remember(ctx, richHost.account) {
-        dev.agentwechat.litetalk.emojistore.EmojiStoreLibrary(ctx.applicationContext.cacheDir, richHost.account)
+    var manageSaved by remember { mutableStateOf(false) }
+    var managingStickerId by remember { mutableStateOf<String?>(null) }
+    var mutatingSaved by remember { mutableStateOf(false) }
+
+    val savedBytesCache = remember { mutableStateMapOf<String, ByteArray>() }
+    val savedBitmapCache = remember { mutableStateMapOf<String, ImageBitmap>() }
+    val savedFailedIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    fun parseSavedList(reply: JSONObject): List<String> {
+        val items = reply.optJSONArray("saved") ?: reply.optJSONArray("items") ?: org.json.JSONArray()
+        return buildList {
+            for (i in 0 until items.length()) {
+                val obj = items.optJSONObject(i)
+                val id = obj?.optString("id")?.takeIf { it.isNotBlank() }
+                    ?: items.optString(i).takeIf { it.isNotBlank() }
+                if (id != null) add(id)
+            }
+        }
     }
 
-    LaunchedEffect(selectedTab, storeReloadNonce) {
-        if (selectedTab == 2) {
-            installedPacks = withContext(Dispatchers.IO) { runCatching { localStore.packs() }.getOrDefault(emptyList()) }
+    fun mutateSavedSticker(command: String, stickerId: String) {
+        if (mutatingSaved) return
+        scope.launch {
+            mutatingSaved = true
+            runCatching {
+                val expected = org.json.JSONArray().apply { savedIds.forEach { put(it) } }
+                val query = JSONObject()
+                    .put("command", command)
+                    .put("operation", UUID.randomUUID().toString().replace("-", ""))
+                    .put("id", stickerId)
+                    .put("expected_order", expected)
+                richHost.callFeature(
+                    JSONObject()
+                        .put("action", "sticker_library")
+                        .put("query", query),
+                )
+            }.onSuccess { reply ->
+                val status = reply.optString("status")
+                val projected = parseSavedList(reply)
+                if (projected.isNotEmpty() || reply.has("saved") || reply.has("items")) {
+                    savedIds = projected
+                } else if (status != "not_submitted" && reply.optString("kind") != "error") {
+                    savedIds = when (command) {
+                        "remove_saved" -> savedIds.filterNot { it == stickerId }
+                        "move_saved" -> listOf(stickerId) + savedIds.filterNot { it == stickerId }
+                        else -> savedIds
+                    }
+                }
+                if (command == "remove_saved" && status != "not_submitted" && reply.optString("kind") != "error") {
+                    savedBytesCache.remove(stickerId)
+                    savedBitmapCache.remove(stickerId)
+                    savedFailedIds.remove(stickerId)
+                    onNotice("已从收藏表情中移除。")
+                } else if (command == "move_saved" && status != "not_submitted" && reply.optString("kind") != "error") {
+                    onNotice("已将表情移到最前。")
+                } else if (status == "not_submitted" || reply.optString("kind") == "error") {
+                    onNotice("收藏列表已更新，请重试刚才的操作。")
+                }
+            }.onFailure {
+                onNotice(it.message ?: "收藏表情更新失败。")
+            }
+            managingStickerId = null
+            mutatingSaved = false
         }
     }
 
@@ -886,6 +939,7 @@ private fun StickerPickerTray(
     }
 
     LaunchedEffect(selectedTab) {
+        if (selectedTab != 1) manageSaved = false
         if (selectedTab == 1 && savedIds.isEmpty()) {
             loading = true
             runCatching {
@@ -894,15 +948,7 @@ private fun StickerPickerTray(
                         .put("action", "sticker_library")
                         .put("query", JSONObject().put("command", "saved")),
                 )
-                val items = reply.optJSONArray("saved") ?: reply.optJSONArray("items") ?: org.json.JSONArray()
-                buildList {
-                    for (i in 0 until items.length()) {
-                        val obj = items.optJSONObject(i)
-                        val id = obj?.optString("id")?.takeIf { it.isNotBlank() }
-                            ?: items.optString(i).takeIf { it.isNotBlank() }
-                        if (id != null) add(id)
-                    }
-                }
+                parseSavedList(reply)
             }.onSuccess { savedIds = it }
             loading = false
         } else if (selectedTab == 2 && packs.isEmpty()) {
@@ -948,13 +994,15 @@ private fun StickerPickerTray(
                 }
             }
             Spacer(Modifier.weight(1f))
+            if (selectedTab == 1 && savedIds.isNotEmpty()) {
+                TextButton(onClick = { manageSaved = !manageSaved }) {
+                    Text(if (manageSaved) "完成" else "管理", style = type.footnote, color = colors.accent)
+                }
+            }
             if (onSaveCustomSticker != null) {
                 TextButton(onClick = onSaveCustomSticker) {
                     Text("收藏", style = type.footnote, color = colors.accent)
                 }
-            }
-            TextButton(onClick = { showFullEmojiStore = true }) {
-                Text("商店", style = type.footnote, color = colors.accent)
             }
             TextButton(onClick = onPickCustomSticker) {
                 Text("制作", style = type.footnote, color = colors.accent)
@@ -1018,35 +1066,134 @@ private fun StickerPickerTray(
                         columns = GridCells.Fixed(4),
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         contentPadding = PaddingValues(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(savedIds, key = { it }) { id ->
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = colors.cardBackground,
-                                modifier = Modifier
-                                    .height(56.dp)
-                                    .clickable {
-                                        scope.launch {
-                                            val (_, data) = richHost.loadLibrarySticker(
-                                                JSONObject().put("id", id).put("preview", false),
-                                            )
-                                            if (data != null && data.isNotEmpty()) {
-                                                onSendSticker(data)
-                                            } else {
-                                                onNotice("暂未获取到该收藏表情原图。")
-                                            }
+                            val cachedBitmap = savedBitmapCache[id]
+                            val failed = savedFailedIds[id] == true
+                            LaunchedEffect(id) {
+                                if (cachedBitmap == null && !failed) {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val (_, data) = runCatching {
+                                            richHost.loadLibrarySticker(JSONObject().put("id", id))
+                                        }.getOrElse { 1 to null }
+                                        if (data == null || data.isEmpty()) {
+                                            null
+                                        } else {
+                                            val previewBytes = runCatching {
+                                                UploadPushNative.stickerStillPreview(data)
+                                            }.getOrNull()?.takeIf { it.isNotEmpty() } ?: data
+                                            val img = BitmapFactory.decodeByteArray(
+                                                previewBytes,
+                                                0,
+                                                previewBytes.size,
+                                            )?.asImageBitmap()
+                                            data to img
                                         }
-                                    },
+                                    }
+                                    if (result != null) {
+                                        if (savedBytesCache.size >= 48) {
+                                            savedBytesCache.keys.firstOrNull()?.let { savedBytesCache.remove(it) }
+                                        }
+                                        savedBytesCache[id] = result.first
+                                        val img = result.second
+                                        if (img != null) {
+                                            savedBitmapCache[id] = img
+                                        } else {
+                                            savedFailedIds[id] = true
+                                        }
+                                    } else {
+                                        savedFailedIds[id] = true
+                                    }
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.cardBackground)
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (manageSaved) {
+                                                managingStickerId = id
+                                            } else {
+                                                val cached = savedBytesCache[id]
+                                                if (cached != null && cached.isNotEmpty()) {
+                                                    onSendSticker(cached)
+                                                } else {
+                                                    scope.launch {
+                                                        val (_, data) = richHost.loadLibrarySticker(
+                                                            JSONObject().put("id", id),
+                                                        )
+                                                        if (data != null && data.isNotEmpty()) {
+                                                            savedBytesCache[id] = data
+                                                            onSendSticker(data)
+                                                        } else {
+                                                            onNotice("暂未获取到该收藏表情原图。")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onLongClick = { managingStickerId = id },
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(6.dp)) {
-                                    Text(
-                                        text = id.take(8),
-                                        style = type.caption,
-                                        color = colors.primaryText,
-                                        maxLines = 1,
-                                    )
+                                when {
+                                    cachedBitmap != null -> {
+                                        Image(
+                                            bitmap = cachedBitmap,
+                                            contentDescription = "收藏表情",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.size(54.dp),
+                                        )
+                                    }
+                                    failed -> {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = PyIcons.emoji,
+                                                contentDescription = null,
+                                                tint = colors.tertiaryText,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                            Text(
+                                                text = id.take(6),
+                                                style = type.caption,
+                                                color = colors.tertiaryText,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                    else -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 1.5.dp,
+                                            color = colors.tertiaryText,
+                                        )
+                                    }
+                                }
+                                if (manageSaved) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.destructive),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PyIcons.close,
+                                            contentDescription = "管理表情",
+                                            tint = tokenWhite,
+                                            modifier = Modifier.size(10.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1059,11 +1206,9 @@ private fun StickerPickerTray(
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     }
-                } else if (installedPacks.isEmpty() && packs.isEmpty()) {
+                } else if (packs.isEmpty()) {
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        TextButton(onClick = { showFullEmojiStore = true }) {
-                            Text("打开表情商店浏览并添加专辑", style = type.footnote, color = colors.accent)
-                        }
+                        Text("暂无可浏览的表情商店专辑。", style = type.footnote, color = colors.secondaryText)
                     }
                 } else {
                     LazyColumn(
@@ -1071,43 +1216,6 @@ private fun StickerPickerTray(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(installedPacks, key = { "local_${it.productId}" }) { localPack ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.cardBackground)
-                                    .clickable {
-                                        val first = localPack.items.firstOrNull() ?: return@clickable
-                                        scope.launch {
-                                            val bytes = withContext(Dispatchers.IO) {
-                                                runCatching { localStore.itemFile(localPack, first).readBytes() }.getOrNull()
-                                            }
-                                            if (bytes != null && bytes.isNotEmpty()) {
-                                                onSendSticker(bytes)
-                                            } else {
-                                                onNotice("读取本地表情文件失败。")
-                                            }
-                                        }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(PyIcons.emoji, contentDescription = null, tint = colors.tintTeal, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    "${localPack.packName.ifBlank { localPack.productId }}（已安装 ${localPack.items.size}）",
-                                    style = type.body,
-                                    color = colors.primaryText,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                TextButton(onClick = { showFullEmojiStore = true }) {
-                                    Text("管理", style = type.caption, color = colors.accent)
-                                }
-                            }
-                        }
                         items(packs, key = { it.first }) { (packId, title) ->
                             Row(
                                 modifier = Modifier
@@ -1159,22 +1267,54 @@ private fun StickerPickerTray(
         }
     }
 
-    if (showFullEmojiStore) {
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = {
-                showFullEmojiStore = false
-                storeReloadNonce++
+    managingStickerId?.let { targetId ->
+        val previewBmp = savedBitmapCache[targetId]
+        PyDialog(
+            title = "管理收藏表情",
+            onDismiss = { if (!mutatingSaved) managingStickerId = null },
+            size = PyDialogSize.Sm,
+            actions = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    PyPrimaryButton(
+                        text = if (mutatingSaved) "处理中…" else "移到最前",
+                        enabled = !mutatingSaved,
+                        onClick = { mutateSavedSticker("move_saved", targetId) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    PySecondaryButton(
+                        text = "从收藏移除",
+                        enabled = !mutatingSaved,
+                        onClick = { mutateSavedSticker("remove_saved", targetId) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    PySecondaryButton(
+                        text = "取消",
+                        enabled = !mutatingSaved,
+                        onClick = { managingStickerId = null },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            dev.agentwechat.litetalk.emojistore.EmojiStorePanel(
-                account = richHost.account,
-                call = richHost.callFeature,
-                onBack = {
-                    showFullEmojiStore = false
-                    storeReloadNonce++
-                },
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (previewBmp != null) {
+                    Image(
+                        bitmap = previewBmp,
+                        contentDescription = "收藏表情预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(84.dp),
+                    )
+                }
+                Text(
+                    text = "可将此收藏表情置顶或从云端收藏列表中移除。",
+                    style = type.footnote,
+                    color = colors.secondaryText,
+                )
+            }
         }
     }
 }

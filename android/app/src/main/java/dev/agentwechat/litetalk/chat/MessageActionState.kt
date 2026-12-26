@@ -638,13 +638,12 @@ internal data class QuoteTarget(
     val sentAt: Long,
     val outgoing: Boolean,
     val groupSender: String? = null,
-    val partialText: String? = null,
 ) {
     /** 引用条上的发送者：自己显示「我」，对方显示会话标题。 */
     fun senderLabel(threadTitle: String): String =
         if (outgoing) "我" else groupSender?.takeIf { it.isNotBlank() } ?: threadTitle.ifBlank { threadID }
 
-    val summary: String get() = quoteSummary(partialText?.takeIf { it.isNotBlank() } ?: body)
+    val summary: String get() = quoteSummary(body)
 }
 
 /**

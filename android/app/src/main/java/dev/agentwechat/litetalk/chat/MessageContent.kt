@@ -690,15 +690,6 @@ private fun quotePreview(row: JSONObject): String? {
         "image" -> "图片"; "sticker" -> "表情"; "contact" -> "联系人名片"; "location" -> "位置"
         "link" -> "链接"; "file" -> "文件"; "forwarded" -> "合并转发"; "channels" -> "视频号"; else -> "文字"
     }
-    val partial = excerpt.text("partialText")
-    if (partial != null) {
-        val partialDisplay = buildString {
-            if (excerpt.optBoolean("partialTruncatedBefore")) append("…")
-            append(partial)
-            if (excerpt.optBoolean("partialTruncatedAfter")) append("…")
-        }
-        return listOfNotNull("引用部分内容 · $label", partialDisplay).joinToString("\n")
-    }
     val link = excerpt.optJSONObject("link")
     val text = excerpt.text("text") ?: link?.text("title") ?: link?.text("summary")
     return listOfNotNull("引用 · $label", text,

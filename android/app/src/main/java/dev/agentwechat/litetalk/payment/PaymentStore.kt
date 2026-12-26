@@ -42,3 +42,93 @@ internal object WCPaySignKeyStore {
 
     fun resetToDefault(context: Context): Boolean = save(context, DEFAULT_KEY)
 }
+
+/**
+ * Persistent anti-replay journal for payment mutations (Red Packet open, Transfer confirm/refund).
+ * Prevents accidental duplicate submissions across dialog reopens, retries, or process restarts.
+ */
+internal object PaymentActionJournal {
+    private const val PREFS = "litetalk.payment.journal.v1"
+    private const val IN_FLIGHT_PREFIX = "inflight:"
+    private const val SETTLED_PREFIX = "settled:"
+
+    enum class State { NONE, IN_FLIGHT, SETTLED }
+
+    private fun entryKey(account: String, kind: String, peer: String, messageId: String): String {
+        val raw = "${account.trim()}|${kind.trim()}|${peer.trim()}|${messageId.trim()}"
+        return raw.hashCode().toUInt().toString(16) + "_" + messageId.takeLast(16)
+    }
+
+    fun state(
+        context: Context,
+        account: String,
+        kind: String,
+        peer: String,
+        messageId: String,
+    ): State {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(entryKey(account, kind, peer, messageId), null) ?: return State.NONE
+        return when {
+            raw.startsWith(SETTLED_PREFIX) -> State.SETTLED
+            raw.startsWith(IN_FLIGHT_PREFIX) -> State.IN_FLIGHT
+            else -> State.NONE
+        }
+    }
+
+    fun note(
+        context: Context,
+        account: String,
+        kind: String,
+        peer: String,
+        messageId: String,
+    ): String? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(entryKey(account, kind, peer, messageId), null) ?: return null
+        return raw.substringAfter(":", "").ifBlank { null }
+    }
+
+    fun markInFlight(
+        context: Context,
+        account: String,
+        kind: String,
+        peer: String,
+        messageId: String,
+        label: String,
+    ): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val key = entryKey(account, kind, peer, messageId)
+        val existing = prefs.getString(key, null)
+        if (existing != null && (existing.startsWith(IN_FLIGHT_PREFIX) || existing.startsWith(SETTLED_PREFIX))) {
+            return false
+        }
+        return prefs.edit().putString(key, "$IN_FLIGHT_PREFIX$label").commit()
+    }
+
+    fun markSettled(
+        context: Context,
+        account: String,
+        kind: String,
+        peer: String,
+        messageId: String,
+        label: String,
+    ) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putString(entryKey(account, kind, peer, messageId), "$SETTLED_PREFIX$label").apply()
+    }
+
+    fun clearInFlight(
+        context: Context,
+        account: String,
+        kind: String,
+        peer: String,
+        messageId: String,
+    ) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val key = entryKey(account, kind, peer, messageId)
+        val existing = prefs.getString(key, null)
+        if (existing != null && existing.startsWith(IN_FLIGHT_PREFIX)) {
+            prefs.edit().remove(key).apply()
+        }
+    }
+}
+

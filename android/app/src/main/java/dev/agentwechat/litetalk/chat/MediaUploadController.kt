@@ -45,7 +45,7 @@ internal class ChatRichSendHost(
         sha256: String,
         quote: QuoteTarget?,
     ) -> JSONObject,
-    val sendVideo: suspend (recipient: String, movie: ByteArray, poster: ByteArray, durationSeconds: Int, quote: QuoteTarget?) -> JSONObject,
+    val sendVideo: suspend (recipient: String, movie: ByteArray, poster: ByteArray, durationSeconds: Int) -> JSONObject,
     val sendOriginalVideo: (suspend (
         recipient: String,
         movie: ByteArray,
@@ -55,11 +55,10 @@ internal class ChatRichSendHost(
         sourceFile: File,
         byteCount: Long,
         sha256: String,
-        quote: QuoteTarget?,
     ) -> JSONObject)? = null,
-    val sendVoice: suspend (recipient: String, pcm16kMono: ByteArray, quote: QuoteTarget?) -> JSONObject,
+    val sendVoice: suspend (recipient: String, pcm16kMono: ByteArray) -> JSONObject,
     val sendFile: suspend (recipient: String, name: String, sourceFile: File, byteCount: Long, sha256: String) -> JSONObject,
-    val sendSticker: suspend (recipient: String, gifBytes: ByteArray, quote: QuoteTarget?) -> JSONObject,
+    val sendSticker: suspend (recipient: String, gifBytes: ByteArray) -> JSONObject,
     val savePreparedSticker: (suspend (gifBytes: ByteArray) -> JSONObject)? = null,
     val downloadStickerPack: (suspend (packId: String) -> ByteArray?)? = null,
     val sendTextWithMentions: (suspend (recipient: String, body: String, mentions: List<String>, mentionAll: Boolean, quote: QuoteTarget?) -> JSONObject)? = null,
@@ -329,11 +328,6 @@ internal object ChatMediaPreparer {
             if (quote != null) {
                 obj.put("quote_server_id", quote.serverID)
                 obj.put("quote_created_at", (quote.sentAt.let { if (it > 10_000_000_000L) it / 1000L else it }).coerceAtLeast(1L))
-                val partial = quote.partialText
-                if (!partial.isNullOrEmpty() && partial != quote.body && quote.body.contains(partial)) {
-                    obj.put("quote_body", quote.body)
-                    obj.put("quote_partial_text", partial)
-                }
             }
         }
 
@@ -568,7 +562,6 @@ internal object ChatMediaPreparer {
         sourceFile: File,
         byteCount: Long,
         sha256: String,
-        quote: QuoteTarget? = null,
     ): JSONObject {
         val journalFile = File.createTempFile("orig_vid_journal_", ".bin", context.cacheDir)
         return MediaNative.Transfer().use { token ->
@@ -579,7 +572,7 @@ internal object ChatMediaPreparer {
                 ).use { journalPfd ->
                     try {
                         session.sendOriginalVideo(
-                            originalVideoControl(account, recipient, durationSeconds, displayName, byteCount, sha256, quote),
+                            originalVideoControl(account, recipient, durationSeconds, displayName, byteCount, sha256),
                             movie,
                             poster,
                             srcPfd.fd,

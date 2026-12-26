@@ -29,7 +29,6 @@ import dev.agentwechat.litetalk.storage.AccountMediaCache
 import dev.agentwechat.litetalk.storage.MessageStore
 import dev.agentwechat.litetalk.contacts.ContactDirectoryStore
 import dev.agentwechat.litetalk.contacts.IncomingFriendItem
-import dev.agentwechat.litetalk.moments.MomentsFeedReadState
 import dev.agentwechat.litetalk.notifications.NotificationCenter
 import dev.agentwechat.litetalk.settings.AppPreferences
 import dev.agentwechat.litetalk.settings.AutoDownloadPolicy
@@ -246,7 +245,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                 nativeGeneration = session.setForeground(true)
                 check(nativeGeneration != 0L) { "Foreground permission unavailable" }
                 connectionLease++
-                MomentsFeedReadState.loadForAccount(app, saved.account)
                 // 启动前台长连推送通道（失败时静默降级为短连接 foreground_sync / sync 轮询）。
                 var pushStarted = runCatching {
                     val pushReply = wire.withLock {
@@ -268,8 +266,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                     while (more && pages++ < 50) {
                         var syncedIncoming: JSONArray? = null
                         var syncedCallEvents: JSONArray? = null
-                        var syncedMomentFeedRead: Long? = null
-                        var syncedMomentsPending = false
                         var hadPriorCursor = false
                         wire.withLock {
                             val before = withContext(Dispatchers.IO) { store.cursor() }
@@ -302,9 +298,7 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                             if (hadPriorCursor) {
                                 syncedIncoming = page.optJSONArray("messages")
                                 syncedCallEvents = page.optJSONArray("callEvents")
-                                syncedMomentsPending = page.optBoolean("momentsPending", false)
                             }
-                            syncedMomentFeedRead = page.optLong("momentFeedRead", 0L).takeIf { it > 0L }
                             transport = reply.optString("syncTransport").ifEmpty { null }
                             more = page.optBoolean("hasMore")
                         }
@@ -319,37 +313,6 @@ internal class InboxController(context: Context, private val saved: SavedAccount
                         }
                         syncedCallEvents?.takeIf { it.length() > 0 }?.let { events ->
                             onCallEvents?.invoke(events)
-                        }
-                        syncedMomentFeedRead?.let { through ->
-                            MomentsFeedReadState.reconcileRemoteFeedRead(app, saved.account, through)
-                        }
-                        if (hadPriorCursor && syncedMomentsPending && !more) {
-                            scope.launch {
-                                runCatching {
-                                    val feedReply = featureCall(
-                                        JSONObject()
-                                            .put("action", "moments_feed")
-                                            .put("mode", "refresh"),
-                                    )
-                                    if (feedReply.optString("kind") == "moments_snapshot") {
-                                        val posts = feedReply.optJSONObject("moments")?.optJSONArray("posts")
-                                        if (posts != null) {
-                                            for (i in 0 until posts.length()) {
-                                                val post = posts.optJSONObject(i) ?: continue
-                                                val publisher = post.optString("publisher")
-                                                val createdAt = post.optLong("createdAt", 0L)
-                                                if (publisher.isNotBlank() && createdAt > 0L) {
-                                                    MomentsFeedReadState.noteFriendFeedPost(
-                                                        saved.account,
-                                                        createdAt,
-                                                        publisher,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
                         if (!preferencesLoaded) {
                             preferencesLoaded = true
@@ -1086,11 +1049,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         movie: ByteArray,
         poster: ByteArray,
         durationSeconds: Int = 1,
-        quote: QuoteTarget? = null,
     ): JSONObject {
         val session = owner ?: error("连接尚未就绪")
         check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
-        val control = ChatMediaPreparer.videoControl(saved.account, recipient, durationSeconds, quote)
+        val control = ChatMediaPreparer.videoControl(saved.account, recipient, durationSeconds, null)
         return wire.withLock { session.sendVideo(control, movie, poster) }
     }
 
@@ -1104,27 +1066,22 @@ internal class InboxController(context: Context, private val saved: SavedAccount
         sourceFile: File,
         byteCount: Long,
         sha256: String,
-        quote: QuoteTarget? = null,
     ): JSONObject {
         val session = owner ?: error("连接尚未就绪")
         check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
         return wire.withLock {
             ChatMediaPreparer.uploadOriginalVideoUsingSession(
                 app, session, saved.account, recipient, movie, poster,
-                durationSeconds, displayName, sourceFile, byteCount, sha256, quote,
+                durationSeconds, displayName, sourceFile, byteCount, sha256,
             )
         }
     }
 
     /** 发送 16 kHz PCM 语音消息（Batch 1）。 */
-    suspend fun sendVoice(
-        recipient: String,
-        pcm16kMono: ByteArray,
-        quote: QuoteTarget? = null,
-    ): JSONObject {
+    suspend fun sendVoice(recipient: String, pcm16kMono: ByteArray): JSONObject {
         val session = owner ?: error("连接尚未就绪")
         check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
-        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, quote)
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
         return wire.withLock { session.sendVoice(control, pcm16kMono) }
     }
 
@@ -1146,14 +1103,10 @@ internal class InboxController(context: Context, private val saved: SavedAccount
     }
 
     /** 发送表情消息（Batch 1）。 */
-    suspend fun sendSticker(
-        recipient: String,
-        gifBytes: ByteArray,
-        quote: QuoteTarget? = null,
-    ): JSONObject {
+    suspend fun sendSticker(recipient: String, gifBytes: ByteArray): JSONObject {
         val session = owner ?: error("连接尚未就绪")
         check(foreground && state is InboxState.Connected) { "连接尚未就绪" }
-        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, quote)
+        val control = ChatMediaPreparer.pictureControl(saved.account, recipient, null)
         return wire.withLock { session.sendSticker(control, gifBytes) }
     }
 
