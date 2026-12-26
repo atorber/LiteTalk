@@ -195,4 +195,46 @@ class BatchMediaExportTest {
         assertEquals("a_b_c___2.pdf", second)
         assertEquals("litetalk_9.jpg", blank)
     }
+
+    @Test
+    fun forceCompleteCancelledUnsticksCancellingWhenCoordinatorNeverStarted() = runBlocking {
+        val candidates = sampleCandidates()
+        var state = BatchMediaExportReducer.initial(candidates)
+        state = BatchMediaExportReducer.startRun(state)
+        state = BatchMediaExportReducer.requestCancel(state)
+        assertTrue(state.phase is BatchExportPhase.Cancelling)
+        state = BatchMediaExportReducer.forceCompleteCancelled(state)
+        assertFalse(state.isBusy)
+        val completed = state.phase as BatchExportPhase.Completed
+        assertTrue(completed.summary.cancelled)
+        assertEquals(3, completed.summary.totalRequested)
+        assertEquals(0, completed.summary.processedCount)
+    }
+
+    @Test
+    fun coordinatorRecordsCleanupFailuresInSummary() = runBlocking {
+        val candidates = sampleCandidates().take(1)
+        val summary = BatchMediaExportCoordinator.run(
+            candidates = candidates,
+            mode = BatchExportMode.DIRECTORY_SAF,
+        ) { _, registerCleanup ->
+            registerCleanup { throw IllegalStateException("provider refused deleteDocument") }
+            BatchExportActionResult.Failed("目标文件写入失败")
+        }
+        assertEquals(1, summary.failedCount)
+        assertEquals(1, summary.cleanupFailures.size)
+        assertTrue(summary.cleanupFailures.single().contains("provider refused deleteDocument"))
+        assertTrue(summary.cleanupFailures.single().contains(candidates[0].displayName))
+    }
+
+    @Test
+    fun mediaStorePermissionPolicyCoversApi26to28AndModernAndroid() {
+        assertTrue(BatchMediaExportIo.requiresLegacyStoragePermission(26))
+        assertTrue(BatchMediaExportIo.requiresLegacyStoragePermission(28))
+        assertFalse(BatchMediaExportIo.requiresLegacyStoragePermission(29))
+        assertFalse(BatchMediaExportIo.requiresLegacyStoragePermission(36))
+        assertFalse(BatchMediaExportIo.canWriteMediaStore(28, legacyPermissionGranted = false))
+        assertTrue(BatchMediaExportIo.canWriteMediaStore(28, legacyPermissionGranted = true))
+        assertTrue(BatchMediaExportIo.canWriteMediaStore(29, legacyPermissionGranted = false))
+    }
 }

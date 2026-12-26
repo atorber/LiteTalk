@@ -1,8 +1,10 @@
 package dev.agentwechat.litetalk.chat
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -12,6 +14,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import dev.agentwechat.litetalk.native.MediaReader
 import dev.agentwechat.litetalk.native.MessageFileReader
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -28,6 +31,22 @@ import java.io.OutputStream
  */
 internal object BatchMediaExportIo {
     private const val STREAM_BUFFER_BYTES = 64 * 1024
+
+    /** API 26–28 write public Pictures/Movies directly and need WRITE_EXTERNAL_STORAGE. */
+    internal fun requiresLegacyStoragePermission(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt < 29
+
+    internal fun canWriteMediaStore(sdkInt: Int, legacyPermissionGranted: Boolean): Boolean =
+        !requiresLegacyStoragePermission(sdkInt) || legacyPermissionGranted
+
+    internal fun hasLegacyStoragePermission(context: Context, sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+        if (!requiresLegacyStoragePermission(sdkInt)) {
+            true
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
 
     /** 从会话消息列表提取可导出的图片 / 视频 / 文件候选项（排除已撤回消息，最新在前）。 */
     fun extractCandidates(messages: List<ChatRow>): Pair<List<BatchExportCandidate>, Map<String, ChatRow>> {
@@ -267,9 +286,17 @@ internal object BatchMediaExportIo {
 
             currentCoroutineContext().ensureActive()
             val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-            resolver.update(uri, publish, null, null)
+            val updated = resolver.update(uri, publish, null, null)
+            if (updated <= 0) {
+                return BatchExportActionResult.Failed("相册图片条目发布失败（IS_PENDING 未清除，已清理未完成条目）")
+            }
             return BatchExportActionResult.Succeeded
         } else {
+            if (!hasLegacyStoragePermission(context)) {
+                return BatchExportActionResult.Failed(
+                    "Android 8/9 保存到相册需要存储权限（WRITE_EXTERNAL_STORAGE）；请在系统设置授权，或改用「导出到目录（SAF）」。",
+                )
+            }
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                 "LiteTalk",
@@ -318,9 +345,17 @@ internal object BatchMediaExportIo {
 
             currentCoroutineContext().ensureActive()
             val publish = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-            resolver.update(uri, publish, null, null)
+            val updated = resolver.update(uri, publish, null, null)
+            if (updated <= 0) {
+                return BatchExportActionResult.Failed("相册视频条目发布失败（IS_PENDING 未清除，已清理未完成条目）")
+            }
             return BatchExportActionResult.Succeeded
         } else {
+            if (!hasLegacyStoragePermission(context)) {
+                return BatchExportActionResult.Failed(
+                    "Android 8/9 保存到相册需要存储权限（WRITE_EXTERNAL_STORAGE）；请在系统设置授权，或改用「导出到目录（SAF）」。",
+                )
+            }
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
                 "LiteTalk",
@@ -353,7 +388,9 @@ internal object BatchMediaExportIo {
     }
 
     private fun deleteSafDocumentSafely(resolver: ContentResolver, uri: Uri) {
-        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+        // Propagate provider refusal so the coordinator can record a cleanup failure
+        // in the summary instead of silently leaving a half-written document behind.
+        DocumentsContract.deleteDocument(resolver, uri)
     }
 
     private fun guessMimeForFileName(name: String): String {

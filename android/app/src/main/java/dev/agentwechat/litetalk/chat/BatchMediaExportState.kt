@@ -77,6 +77,8 @@ internal data class BatchExportSummary(
     val succeeded: List<BatchExportItemRecord>,
     val skipped: List<BatchExportItemRecord>,
     val failed: List<BatchExportItemRecord>,
+    /** Non-fatal cleanup failures (e.g. SAF provider refused to delete a half-written document). */
+    val cleanupFailures: List<String> = emptyList(),
 ) {
     val succeededCount: Int get() = succeeded.size
     val skippedCount: Int get() = skipped.size
@@ -197,6 +199,31 @@ internal object BatchMediaExportReducer {
             else -> state
         }
 
+    /**
+     * Safety net for cancellation that arrives before the coordinator's
+     * onSummaryReady fires (e.g. job cancelled before its first suspension):
+     * transition out of Running/Cancelling instead of leaving the dialog stuck.
+     */
+    fun forceCompleteCancelled(state: BatchExportUiState): BatchExportUiState {
+        val progress = when (val p = state.phase) {
+            is BatchExportPhase.Running -> p.progress
+            is BatchExportPhase.Cancelling -> p.progress
+            else -> return state
+        }
+        return state.copy(
+            phase = BatchExportPhase.Completed(
+                BatchExportSummary(
+                    mode = state.mode,
+                    cancelled = true,
+                    totalRequested = progress.totalCount.coerceAtLeast(state.selectedCount),
+                    succeeded = emptyList(),
+                    skipped = emptyList(),
+                    failed = emptyList(),
+                ),
+            ),
+        )
+    }
+
     fun complete(state: BatchExportUiState, summary: BatchExportSummary): BatchExportUiState =
         state.copy(phase = BatchExportPhase.Completed(summary))
 
@@ -272,6 +299,7 @@ internal object BatchMediaExportCoordinator {
         val succeeded = mutableListOf<BatchExportItemRecord>()
         val skipped = mutableListOf<BatchExportItemRecord>()
         val failed = mutableListOf<BatchExportItemRecord>()
+        val cleanupFailures = mutableListOf<String>()
         val total = candidates.size
 
         fun currentSummary(cancelled: Boolean) = BatchExportSummary(
@@ -281,6 +309,7 @@ internal object BatchMediaExportCoordinator {
             succeeded = succeeded.toList(),
             skipped = skipped.toList(),
             failed = failed.toList(),
+            cleanupFailures = cleanupFailures.toList(),
         )
 
         if (total == 0) {
@@ -335,7 +364,10 @@ internal object BatchMediaExportCoordinator {
                 if (cleanups.isEmpty()) return
                 withContext(NonCancellable) {
                     for (cleanup in cleanups.asReversed()) {
-                        runCatching { cleanup() }
+                        runCatching { cleanup() }.onFailure { err ->
+                            val detail = err.message?.takeIf { it.isNotBlank() } ?: "清理失败"
+                            cleanupFailures.add("${candidate.displayName}：$detail")
+                        }
                     }
                 }
                 cleanups.clear()

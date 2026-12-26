@@ -1,6 +1,8 @@
 package dev.agentwechat.litetalk.chat
 
+import android.Manifest
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -53,6 +55,7 @@ import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PyTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -84,6 +87,7 @@ internal fun BatchMediaExportDialog(
     var state by remember(candidates) { mutableStateOf(BatchMediaExportReducer.initial(candidates)) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     val cancelFlag = remember { AtomicBoolean(false) }
+    var legacyPermissionDenied by remember { mutableStateOf(false) }
 
     fun cancelActiveExport() {
         cancelFlag.set(true)
@@ -106,7 +110,7 @@ internal fun BatchMediaExportDialog(
         state = BatchMediaExportReducer.startRun(state.copy(mode = mode))
         val usedNames = mutableSetOf<String>()
 
-        activeJob = scope.launch {
+        activeJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val summary = BatchMediaExportCoordinator.run(
                     candidates = chosen,
@@ -159,7 +163,12 @@ internal fun BatchMediaExportDialog(
                 }
                 state = BatchMediaExportReducer.complete(state, summary)
             } catch (_: CancellationException) {
-                // `onSummaryReady` already transitioned UI to Completed(cancelled = true).
+                // Usually onSummaryReady already transitioned UI to Completed(cancelled = true);
+                // if cancellation arrived before the coordinator ran, complete as cancelled
+                // here so the dialog can never stay stuck in Cancelling.
+                if (state.isBusy) {
+                    state = BatchMediaExportReducer.forceCompleteCancelled(state)
+                }
             } finally {
                 activeJob = null
             }
@@ -171,6 +180,16 @@ internal fun BatchMediaExportDialog(
     ) { treeUri ->
         if (treeUri != null) {
             launchExport(BatchExportMode.DIRECTORY_SAF, safTreeUri = treeUri)
+        }
+    }
+    val legacyPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            legacyPermissionDenied = false
+            launchExport(BatchExportMode.GALLERY_MEDIA_STORE, safTreeUri = null)
+        } else {
+            legacyPermissionDenied = true
         }
     }
 
@@ -223,6 +242,26 @@ internal fun BatchMediaExportDialog(
                             title = "普通文件将被跳过",
                             content = "已选中 ${state.selectedFileCount} 个普通文件。保存到系统相册仅支持图片和视频；如需导出普通文件请切换「导出到目录（SAF）」。",
                             tone = PyNoticeTone.Info,
+                        )
+                    }
+                    if (state.mode == BatchExportMode.GALLERY_MEDIA_STORE &&
+                        BatchMediaExportIo.requiresLegacyStoragePermission()
+                    ) {
+                        PyNotice(
+                            title = "Android 8/9 存储权限说明",
+                            content = if (legacyPermissionDenied) {
+                                "未授予存储权限，无法写入相册；可改用「导出到目录（SAF）」，或在系统设置中授予存储权限。"
+                            } else {
+                                "当前系统（API ${Build.VERSION.SDK_INT}）保存到相册需要 WRITE_EXTERNAL_STORAGE 权限；按提示授权即可，也可改用「导出到目录（SAF）」。"
+                            },
+                            tone = if (legacyPermissionDenied) PyNoticeTone.Warning else PyNoticeTone.Info,
+                        )
+                    }
+                    if (state.mode == BatchExportMode.DIRECTORY_SAF) {
+                        Text(
+                            text = "SAF 目录导出无需存储权限，适用于 Android 8.0+ 全部版本。",
+                            style = type.caption,
+                            color = colors.secondaryText,
                         )
                     }
 
@@ -305,7 +344,14 @@ internal fun BatchMediaExportDialog(
                             enabled = state.selectedCount > 0,
                             onClick = {
                                 if (state.mode == BatchExportMode.GALLERY_MEDIA_STORE) {
-                                    launchExport(BatchExportMode.GALLERY_MEDIA_STORE, safTreeUri = null)
+                                    if (BatchMediaExportIo.requiresLegacyStoragePermission() &&
+                                        !BatchMediaExportIo.hasLegacyStoragePermission(context)
+                                    ) {
+                                        legacyPermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                    } else {
+                                        legacyPermissionDenied = false
+                                        launchExport(BatchExportMode.GALLERY_MEDIA_STORE, safTreeUri = null)
+                                    }
                                 } else {
                                     safTreeLauncher.launch(null)
                                 }
@@ -373,6 +419,9 @@ internal fun BatchMediaExportDialog(
                             if (summary.cancelled) {
                                 append("，未完成写入的临时文件已自动清理。")
                             }
+                            if (summary.cleanupFailures.isNotEmpty()) {
+                                append(" 清理失败 ${summary.cleanupFailures.size} 项（详见下方）。")
+                            }
                         },
                         tone = when {
                             summary.failedCount > 0 -> PyNoticeTone.Warning
@@ -437,6 +486,26 @@ internal fun BatchMediaExportDialog(
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if (summary.cleanupFailures.isNotEmpty()) {
+                        Text(
+                            text = "清理失败记录（${summary.cleanupFailures.size}）",
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.destructive,
+                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 120.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            summary.cleanupFailures.forEach { issue ->
+                                Text(
+                                    text = issue,
+                                    style = type.caption,
+                                    color = colors.secondaryText,
+                                )
                             }
                         }
                     }

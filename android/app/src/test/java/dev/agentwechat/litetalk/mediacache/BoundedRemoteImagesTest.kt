@@ -57,6 +57,23 @@ class BoundedRemoteImagesTest {
         assertNull(exact)
     }
 
+    @Test fun readBounded_rejectsStreamThatOnlyReturnsZeroForever() {
+        var reads = 0
+        val zeroStream = object : InputStream() {
+            override fun read(): Int {
+                reads++
+                return 0
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reads++
+                return 0
+            }
+        }
+        assertNull(BoundedRemoteImages.readBounded(zeroStream, 16, bufferSize = 4))
+        assertTrue("zero-read loop must terminate quickly, reads=$reads", reads <= 512)
+    }
+
     @Test fun readBounded_stopsReadingAfterCrossingCap() {
         var observed = 0
         val stream = object : InputStream() {

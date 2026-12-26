@@ -14,6 +14,7 @@ internal object BoundedRemoteImages {
     const val DEFAULT_MAX_BYTES = 8 * 1024 * 1024
     const val CONNECT_TIMEOUT_MS = 8_000
     const val READ_TIMEOUT_MS = 10_000
+    const val MAX_CONSECUTIVE_ZERO_READS = 64
 
     /**
      * Only https with a non-empty host is fetchable. With [upgradeHttp], a plain
@@ -59,10 +60,17 @@ internal object BoundedRemoteImages {
         val chunk = ByteArray(bufferSize.coerceIn(1, 64 * 1024))
         val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
         var total = 0
+        var zeroReads = 0
         while (true) {
             val read = stream.read(chunk)
             if (read < 0) break
-            if (read == 0) continue
+            if (read == 0) {
+                // Hostile/broken streams may return 0 forever; bound consecutive zero reads.
+                zeroReads++
+                if (zeroReads > MAX_CONSECUTIVE_ZERO_READS) return null
+                continue
+            }
+            zeroReads = 0
             if (read > maxBytes - total) return null
             total += read
             out.write(chunk, 0, read)
