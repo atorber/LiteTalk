@@ -14,6 +14,7 @@
 
 #include <jni.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -702,7 +703,12 @@ typedef struct {
 } XMWakeSlot;
 
 static XMWakeSlot g_wake[XM_WAKE_SLOTS];
+// Protects every read/modify of g_wake across sessions and Java threads.
+// wake_trampoline itself stays lock-free: Rust holds its wake mutex across the
+// callback and the matching removal, so DeleteGlobalRef below cannot race it.
+static pthread_mutex_t g_wake_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Caller must hold g_wake_mutex.
 static void wake_release(JNIEnv *env, XMWakeSlot *slot, int unregister) {
   if (slot->listener == NULL) return;
   if (unregister && slot->session != NULL) {
@@ -736,6 +742,8 @@ XM_JNI(jboolean, setPushWake)(JNIEnv *env, jclass clazz, jlong handle,
   (void)clazz;
   const XMNativeSession *session = (const XMNativeSession *)(intptr_t)handle;
   if (session == NULL) return JNI_FALSE;
+  jboolean result = JNI_FALSE;
+  pthread_mutex_lock(&g_wake_mutex);
 
   XMWakeSlot *existing = NULL;
   XMWakeSlot *free_slot = NULL;
@@ -748,9 +756,12 @@ XM_JNI(jboolean, setPushWake)(JNIEnv *env, jclass clazz, jlong handle,
   }
 
   if (listener == NULL) {
-    if (existing == NULL) return JNI_FALSE;
-    wake_release(env, existing, 1);
-    return JNI_TRUE;
+    if (existing != NULL) {
+      wake_release(env, existing, 1);
+      result = JNI_TRUE;
+    }
+    pthread_mutex_unlock(&g_wake_mutex);
+    return result;
   }
 
   // Rust refuses to overwrite an occupied wake slot, so drop our own first.
@@ -759,18 +770,28 @@ XM_JNI(jboolean, setPushWake)(JNIEnv *env, jclass clazz, jlong handle,
     if (free_slot == NULL) free_slot = existing;
     wake_release(env, existing, 1);
   }
-  if (free_slot == NULL) return JNI_FALSE;
+  if (free_slot == NULL) {
+    pthread_mutex_unlock(&g_wake_mutex);
+    return JNI_FALSE;
+  }
 
   jclass listener_class = (*env)->GetObjectClass(env, listener);
-  if (listener_class == NULL) return JNI_FALSE;
+  if (listener_class == NULL) {
+    pthread_mutex_unlock(&g_wake_mutex);
+    return JNI_FALSE;
+  }
   jmethodID signal = (*env)->GetMethodID(env, listener_class, "onPushWake", "()V");
   (*env)->DeleteLocalRef(env, listener_class);
   if (signal == NULL) {
     (*env)->ExceptionClear(env);
+    pthread_mutex_unlock(&g_wake_mutex);
     return JNI_FALSE;
   }
   jobject global = (*env)->NewGlobalRef(env, listener);
-  if (global == NULL) return JNI_FALSE;
+  if (global == NULL) {
+    pthread_mutex_unlock(&g_wake_mutex);
+    return JNI_FALSE;
+  }
 
   free_slot->session = session;
   free_slot->generation = (uint64_t)generation;
@@ -785,8 +806,10 @@ XM_JNI(jboolean, setPushWake)(JNIEnv *env, jclass clazz, jlong handle,
     free_slot->generation = 0;
     free_slot->listener = NULL;
     free_slot->signal = NULL;
+    pthread_mutex_unlock(&g_wake_mutex);
     return JNI_FALSE;
   }
+  pthread_mutex_unlock(&g_wake_mutex);
   return JNI_TRUE;
 }
 
@@ -797,11 +820,13 @@ XM_JNI(void, releasePushWake)(JNIEnv *env, jclass clazz, jlong handle) {
   (void)clazz;
   if (handle == 0) return;
   const XMNativeSession *session = (const XMNativeSession *)(intptr_t)handle;
+  pthread_mutex_lock(&g_wake_mutex);
   for (size_t i = 0; i < XM_WAKE_SLOTS; ++i) {
     if (g_wake[i].listener != NULL && g_wake[i].session == session) {
       wake_release(env, &g_wake[i], 1);
     }
   }
+  pthread_mutex_unlock(&g_wake_mutex);
 }
 
 // ------------------------------------------------- vault wrappers (testing)

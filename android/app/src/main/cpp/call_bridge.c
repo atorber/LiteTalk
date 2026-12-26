@@ -417,6 +417,7 @@ CALL_JNI(jlong, videoStreamOpen)(JNIEnv *env, jclass clazz, jlong session,
   }
   (*env)->GetByteArrayRegion(env, control, 0, len, (jbyte *)buf);
   uint8_t err[VIDEO_STREAM_ERROR_MAX];
+  memset(err, 0, sizeof(err));
   size_t err_len = 0;
   XMVideoStream *stream = NULL;
   if (!(*env)->ExceptionCheck(env)) {
@@ -426,9 +427,24 @@ CALL_JNI(jlong, videoStreamOpen)(JNIEnv *env, jclass clazz, jlong session,
   }
   free(buf);
   xm_transfer_slot_unborrow(transfer);
-  if (error_out != NULL && err_len > 0 &&
-      (*env)->GetArrayLength(env, error_out) >= (jsize)err_len) {
-    (*env)->SetByteArrayRegion(env, error_out, 0, (jsize)err_len, (const jbyte *)err);
+  if (error_out != NULL) {
+    jsize capacity = (*env)->GetArrayLength(env, error_out);
+    if (capacity > 0) {
+      // Always clear the caller's buffer first, then copy the reason and append NUL.
+      jbyte zeros[VIDEO_STREAM_ERROR_MAX];
+      memset(zeros, 0, sizeof(zeros));
+      jsize clear_len = capacity < VIDEO_STREAM_ERROR_MAX ? capacity : VIDEO_STREAM_ERROR_MAX;
+      (*env)->SetByteArrayRegion(env, error_out, 0, clear_len, zeros);
+      if (err_len > 0) {
+        size_t copy_len = err_len;
+        if (copy_len >= (size_t)capacity) copy_len = (size_t)capacity - 1;
+        if (copy_len > 0) {
+          (*env)->SetByteArrayRegion(env, error_out, 0, (jsize)copy_len, (const jbyte *)err);
+        }
+        jbyte terminator = 0;
+        (*env)->SetByteArrayRegion(env, error_out, (jsize)copy_len, 1, &terminator);
+      }
+    }
   }
   return (jlong)(intptr_t)stream;
 }

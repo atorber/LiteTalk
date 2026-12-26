@@ -153,6 +153,10 @@ class RustSession private constructor(private var handle: Long) : AutoCloseable 
         failure: ByteArray? = null,
     ): CallNative.VideoStreamHandle? = withContext(Dispatchers.IO) {
         val error = failure ?: ByteArray(VIDEO_STREAM_ERROR_BYTES)
+        if (failure != null) {
+            // Clear any reused buffer so a shorter error cannot inherit a stale tail.
+            failure.fill(0)
+        }
         lifetime.read {
             check(!closed.get()) { "Session closed" }
             val raw = CallNative.videoStreamOpen(handle, control, transfer.id, error)

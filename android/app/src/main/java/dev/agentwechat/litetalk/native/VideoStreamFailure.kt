@@ -14,7 +14,8 @@ internal object VideoStreamFailure {
         val limit = minOf(buffer.size, MAX_BYTES)
         var end = 0
         while (end < limit && buffer[end] != 0.toByte()) end++
-        if (end == 0) return null
+        // A full buffer without a NUL terminator is a truncated/unsafe write; reject it.
+        if (end == 0 || end >= limit) return null
         val text = runCatching { String(buffer, 0, end, Charsets.UTF_8) }.getOrNull() ?: return null
         val trimmed = text.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_BYTES) return null

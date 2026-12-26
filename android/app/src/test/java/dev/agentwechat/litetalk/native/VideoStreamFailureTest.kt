@@ -20,4 +20,19 @@ class VideoStreamFailureTest {
         assertNull(VideoStreamFailure.reason("   \u0000".toByteArray()))
         assertNull(VideoStreamFailure.reason("bad\u0007reason".toByteArray()))
     }
+
+    @Test fun reason_requiresNulTerminatorWithinBound() {
+        // 256 non-zero bytes without NUL must be rejected (previous code accepted a full read).
+        val unterminated = ByteArray(VideoStreamFailure.MAX_BYTES) { 'a'.code.toByte() }
+        assertNull(VideoStreamFailure.reason(unterminated))
+        // 255 chars + NUL is the maximum safe payload.
+        val max = ByteArray(VideoStreamFailure.MAX_BYTES)
+        val text = "a".repeat(VideoStreamFailure.MAX_BYTES - 1)
+        text.toByteArray().copyInto(max)
+        max[text.length] = 0
+        assertEquals(text, VideoStreamFailure.reason(max))
+        // Oversized buffer still requires a terminator in its first 256 bytes.
+        val big = ByteArray(VideoStreamFailure.MAX_BYTES * 2) { 'b'.code.toByte() }
+        assertNull(VideoStreamFailure.reason(big))
+    }
 }

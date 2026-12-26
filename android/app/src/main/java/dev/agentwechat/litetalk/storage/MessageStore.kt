@@ -224,6 +224,28 @@ internal class MessageStore(
         "SELECT payload FROM deferred WHERE account=? ORDER BY rowid", arrayOf(account),
     ).use { rows -> buildList { while (rows.moveToNext()) add(JSONObject(rows.getString(0))) } }
 
+    /**
+     * Replace the retained deferred-command set after a local reprojection pass.
+     * Projected commands disappear; unsupported/unknown commands returned by Rust
+     * stay persisted for a later attempt. The sync cursor is untouched.
+     */
+    @Synchronized fun replaceDeferred(deferred: JSONArray?) {
+        val frozen: List<String> = if (deferred == null) emptyList() else buildList {
+            for (i in 0 until deferred.length()) {
+                deferred.optJSONObject(i)?.let { add(it.toString()) }
+            }
+        }
+        transaction { db ->
+            db.delete("deferred", "account=?", arrayOf(account))
+            for (payload in frozen) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO deferred(account,payload) VALUES(?,?)",
+                    arrayOf(account, payload),
+                )
+            }
+        }
+    }
+
     /** Retained incoming friend verification envelopes, newest first. */
     @Synchronized fun friendRequests(limit: Int = 200): List<JSONObject> {
         require(limit in 1..500)
