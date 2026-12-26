@@ -36,8 +36,10 @@ boxes remain unchecked; full iOS parity is not claimed.
   (`MigrationCoordinator::default()`).
 - `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools ./gradlew testDebugUnitTest assembleDebug assembleRelease compileDebugAndroidTestKotlin`:
   **BUILD SUCCESSFUL**; `TEST-*.xml` reports 107 files / **1,420 tests / 0
-  failures / 0 errors / 0 skipped**; `androidTest` 50 files / 571 `@Test`
-  compile (compiled only, not run on a device).
+  failures / 0 errors / 0 skipped** (second-round full run before the Track 1
+  late fix; that late fix was verified by targeted test + compile only, not a
+  clean full rerun); `androidTest` 50 files / 571 `@Test` compile (compiled
+  only, not run on a device).
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, **99,635,359 bytes
   (95.02 MiB)**, arm64-v8a (clean rebuild; +33,276 B vs first-round 99,602,083 B).
 - Release APK: `app/build/outputs/apk/release/app-release-unsigned.apk`,
@@ -45,8 +47,17 @@ boxes remain unchecked; full iOS parity is not claimed.
 - Scripts: `python3 ../android/scripts/check_feature_action_bindings.py` (OK),
   `python3 ../android/scripts/i18n_translations.py --check` (OK),
   `git diff --check` (clean).
+- **Track 1 late visibility fix:** Track 1's final commit `c338a523` (aligned
+  Moments publish visibility wire to `friends/only_me/visible_to/hidden_from`
+  plus `MomentVisibilityWireTest`) was omitted from the initial integration
+  cherry-pick set. It is now included on `dev2ios` as equivalent commit
+  `f86b630d` (source `c338a523`). Targeted verification only:
+  `./gradlew :app:testDebugUnitTest --tests 'dev.agentwechat.litetalk.moments.MomentVisibilityWireTest'`
+  (2 tests / 0 failed) and `./gradlew :app:compileDebugKotlin :app:assembleDebug`
+  (BUILD SUCCESSFUL); no clean full cargo/gradle test rerun.
 - Static counts at this HEAD: main Kotlin 339 files / 112,386 lines;
-  `androidTest` 50 files / 571 `@Test`; host `src/test` 106 files / 1,420 `@Test`.
+  `androidTest` 50 files / 571 `@Test`; host `src/test` 107 files / 1,422 `@Test`
+  (one new file with 2 `@Test` from the Track 1 late fix).
   Track 1 removed the 0-reference legacy `calls/`、`payments/`、`notify/` packages
   and their tests.
 
@@ -230,6 +241,15 @@ Moments publish, payment, call, media download, migration or notification flow.
   (pure fetcher-driven unit tests cover 301/302 https→https, relative Location,
   https→http rejection, non-HTTP schemes and hop-limit), and bounded reads
   reject zero-read loops.
+- **Track 1 late visibility fix:** Track 1's final commit `c338a523` was not in
+  the initial integration cherry-pick set; it is now included on `dev2ios` as
+  equivalent commit `f86b630d` (cherry-picked from `c338a523`). It aligns
+  Moments publish visibility wire values in `MomentsWritePanels.kt` to
+  `friends/only_me/visible_to/hidden_from` (matching Rust
+  `moments::accepts_publish` and iOS `MomentsComposer`; previously
+  `public/private/include/exclude` were rejected with `invalid_visibility`) and
+  adds `MomentVisibilityWireTest` (2 `@Test`). Verified by targeted test and
+  `compileDebugKotlin :app:assembleDebug` only; no clean full rerun.
 - **CI workflow:** `.github/workflows/release-android-apk.yml` was added by Track
   1 and hardened in the second review round: read-only build job
   (`contents: read`, `persist-credentials: false`) separated from a
@@ -440,8 +460,10 @@ unreachable (`D1`/wiring gap).
 Moments support feed/refresh/more/details and separate author pages with exact
 unsigned cursors, account/author validation and stale-response cancellation.
 `MomentsWritePanels` wires rich posting (links/articles/music/Ting/mini-program/
-Channels + visibility/location), likes/comments/replies/deletions and the
-interactions inbox; `MomentsSealedArchive` wires Keystore-sealed retained archive;
+Channels + visibility/location; visibility wire values are
+`friends/only_me/visible_to/hidden_from` after the Track 1 late fix
+`c338a523`→`f86b630d`), likes/comments/replies/deletions and the interactions
+inbox; `MomentsSealedArchive` wires Keystore-sealed retained archive;
 `InboxController` + Track 1 JNI wire moments streaming media downloads.
 Fourteen earlier model/state tests passed on device, but current-HEAD real online
 content, mutation and media delivery remain unverified (`D1`).
@@ -505,8 +527,10 @@ catalog/batch panels still need wiring, and no online mutation is verified.
 blocks input or sending.
 
 All three have request-construction/state coverage (Track 1–3 add more host
-tests: 1,420 host unit tests on this branch), but no online forward, favorite
-mutation or typing delivery has been observed on a device.
+  tests: 1,420 host unit tests on this branch), but no online forward, favorite
+mutation or typing delivery has been observed on a device. Static host test
+count is now 1,422 after the Track 1 late `MomentVisibilityWireTest` (targeted
+run only).
 
 ## Roadmap
 
