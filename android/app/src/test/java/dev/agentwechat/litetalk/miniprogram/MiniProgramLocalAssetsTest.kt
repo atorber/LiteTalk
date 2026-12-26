@@ -111,6 +111,34 @@ class MiniProgramLocalAssetsTest {
             allowedSubdirectory = "silent-earth",
         )
         assertTrue(crossBundle is LocalAssetRouteResult.Rejected)
+
+        // Runtime (non-bundled) mini-programs must not read bundled offline assets at all.
+        val runtimeAccess = MiniProgramLocalAssetRouter.resolveRequest(
+            scheme = "https",
+            host = MiniProgramLocalAssetRouter.LOCAL_ASSET_HOST,
+            rawPath = "/miniprogram/silent-earth/index.html",
+            allowedSubdirectory = null,
+            allowAnySubdirectory = false,
+        )
+        assertTrue(runtimeAccess is LocalAssetRouteResult.Rejected)
+    }
+
+    @Test
+    fun percentDecodingRejectsInvalidUtf8InsteadOfReplacingWithReplacementChar() {
+        listOf(
+            "/miniprogram/silent-earth/%FF",
+            "/miniprogram/silent-earth/%C3%28",
+            "/miniprogram/silent-earth/%E4%B8",
+            "/miniprogram/silent-earth/%80",
+        ).forEach { path ->
+            val result = MiniProgramLocalAssetRouter.resolveRequest(
+                scheme = "https",
+                host = MiniProgramLocalAssetRouter.LOCAL_ASSET_HOST,
+                rawPath = path,
+                allowedSubdirectory = "silent-earth",
+            )
+            assertTrue("Expected Rejected for $path, got $result", result is LocalAssetRouteResult.Rejected)
+        }
     }
 
     @Test

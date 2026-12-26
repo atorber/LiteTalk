@@ -2,6 +2,9 @@ package dev.agentwechat.litetalk.miniprogram
 
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicBoolean
 
 /*
@@ -58,16 +61,22 @@ internal object MiniProgramLocalAssetRouter {
      * 解析 WebView 拦截到的请求 URI。
      *
      * @param allowedSubdirectory 非空时额外限制只能访问当前内置小程序所属子目录，防止跨包读取。
+     * @param allowAnySubdirectory 为 false 且 [allowedSubdirectory] 为空时拒绝访问本地资产，
+     *   防止运行时（非内置离线）小程序读取 APK 内的内置离线包。
      */
     fun resolveRequest(
         scheme: String?,
         host: String?,
         rawPath: String?,
         allowedSubdirectory: String? = null,
+        allowAnySubdirectory: Boolean = true,
     ): LocalAssetRouteResult {
         if (!isLocalAssetHost(host)) return LocalAssetRouteResult.NotIntercepted
         if (!scheme.equals("https", ignoreCase = true)) {
             return LocalAssetRouteResult.Rejected("仅允许 HTTPS 虚拟源访问本地离线资产")
+        }
+        if (!allowAnySubdirectory && allowedSubdirectory == null) {
+            return LocalAssetRouteResult.Rejected("仅内置离线小程序可访问本地离线资产")
         }
         val pathOnly = (rawPath ?: "").substringBefore('?').substringBefore('#')
         if (pathOnly.isEmpty()) {
@@ -180,7 +189,14 @@ internal object MiniProgramLocalAssetRouter {
                 i += 1
             }
         }
-        return out.toString(Charsets.UTF_8.name())
+        return try {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(out.toByteArray())).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
     }
 
     private fun hexDigit(c: Char): Int = when (c) {

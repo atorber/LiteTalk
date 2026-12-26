@@ -2,6 +2,7 @@ package dev.agentwechat.litetalk.miniprogram
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Bitmap
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -904,7 +905,15 @@ internal fun MiniProgramHostScreen(
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            PyPrimaryButton(text = "重试", onClick = { relaunchNonce++ })
+                            PyPrimaryButton(
+                                text = "重试",
+                                onClick = {
+                                    val old = webViewRef
+                                    webViewRef = null
+                                    if (old != null) teardownWebViewSafely(old)
+                                    relaunchNonce++
+                                },
+                            )
                             val webFallback = explicitFallbackUrl
                             if (!webFallback.isNullOrBlank() && onOpenFallbackWebUrl != null) {
                                 PySecondaryButton(
@@ -1004,20 +1013,7 @@ internal fun MiniProgramHostScreen(
 
                                             val localHandled: JSONObject? = when (method) {
                                                 "getSystemInfo", "getSystemInfoSync" -> {
-                                                    val dm = ctx.resources.displayMetrics
-                                                    JSONObject().apply {
-                                                        put("brand", Build.BRAND)
-                                                        put("model", Build.MODEL)
-                                                        put("system", "Android ${Build.VERSION.RELEASE}")
-                                                        put("platform", "android")
-                                                        put("pixelRatio", dm.density.toDouble())
-                                                        put("screenWidth", (dm.widthPixels / dm.density).toInt())
-                                                        put("screenHeight", (dm.heightPixels / dm.density).toInt())
-                                                        put("windowWidth", (dm.widthPixels / dm.density).toInt())
-                                                        put("windowHeight", (dm.heightPixels / dm.density).toInt())
-                                                        put("language", java.util.Locale.getDefault().toLanguageTag())
-                                                        put("SDKVersion", "3.4.0")
-                                                    }
+                                                    buildMiniProgramSystemInfo(ctx)
                                                 }
                                                 "setNavigationBarTitle" -> {
                                                     val title = parsedParams.optString("title")
@@ -1236,16 +1232,18 @@ internal fun MiniProgramHostScreen(
                                                 }
                                                 "setStorage", "setStorageSync" -> {
                                                     val key = parsedParams.optString("key")
-                                                    val data = parsedParams.opt("data")?.toString().orEmpty()
                                                     if (key.isNotBlank()) {
-                                                        mpStoragePrefs.edit().putString(key, data).apply()
+                                                        mpStoragePrefs.edit()
+                                                            .putString(key, MiniProgramStorageCodec.encodeValue(parsedParams.opt("data")))
+                                                            .apply()
                                                     }
                                                     JSONObject().put("errMsg", "$method:ok")
                                                 }
                                                 "getStorage", "getStorageSync" -> {
                                                     val key = parsedParams.optString("key")
                                                     val value = if (key.isNotBlank()) mpStoragePrefs.getString(key, null) else null
-                                                    JSONObject().put("data", value ?: JSONObject.NULL).put("errMsg", "$method:ok")
+                                                    val decoded = MiniProgramStorageCodec.decodeStored(value)
+                                                    JSONObject().put("data", decoded?.value ?: JSONObject.NULL).put("errMsg", "$method:ok")
                                                 }
                                                 "removeStorage", "removeStorageSync" -> {
                                                     val key = parsedParams.optString("key")
@@ -1392,6 +1390,57 @@ internal fun MiniProgramHostScreen(
                                             resolveJsCallback(callbackId, reply)
                                         }
                                     }
+
+                                    @JavascriptInterface
+                                    fun invokeSync(method: String, paramsJson: String): String {
+                                        val reply = if (disposed.get()) {
+                                            JSONObject().put("error", "host closed").put("errMsg", "$method:fail host closed")
+                                        } else {
+                                            runCatching {
+                                                val params = JSONObject(paramsJson.ifBlank { "{}" })
+                                                when (method) {
+                                                    "getSystemInfoSync", "getSystemInfo" -> JSONObject()
+                                                        .put("data", buildMiniProgramSystemInfo(ctx))
+                                                        .put("errMsg", "$method:ok")
+                                                    "setStorageSync", "setStorage" -> {
+                                                        val key = params.optString("key")
+                                                        if (key.isBlank()) {
+                                                            JSONObject().put("error", "$method:fail key required")
+                                                        } else {
+                                                            mpStoragePrefs.edit()
+                                                                .putString(key, MiniProgramStorageCodec.encodeValue(params.opt("data")))
+                                                                .apply()
+                                                            JSONObject().put("errMsg", "$method:ok")
+                                                        }
+                                                    }
+                                                    "getStorageSync", "getStorage" -> {
+                                                        val key = params.optString("key")
+                                                        val stored = if (key.isNotBlank()) mpStoragePrefs.getString(key, null) else null
+                                                        val decoded = MiniProgramStorageCodec.decodeStored(stored)
+                                                        JSONObject()
+                                                            .put("data", decoded?.value ?: JSONObject.NULL)
+                                                            .put("errMsg", "$method:ok")
+                                                    }
+                                                    "removeStorageSync", "removeStorage" -> {
+                                                        val key = params.optString("key")
+                                                        if (key.isNotBlank()) mpStoragePrefs.edit().remove(key).apply()
+                                                        JSONObject().put("errMsg", "$method:ok")
+                                                    }
+                                                    "clearStorageSync", "clearStorage" -> {
+                                                        mpStoragePrefs.edit().clear().apply()
+                                                        JSONObject().put("errMsg", "$method:ok")
+                                                    }
+                                                    else -> JSONObject().put("error", "$method:fail unsupported sync method")
+                                                }
+                                            }.getOrElse { err ->
+                                                JSONObject().put(
+                                                    "error",
+                                                    "$method:fail ${err.message ?: "sync_bridge_error"}",
+                                                )
+                                            }
+                                        }
+                                        return reply.toString()
+                                    }
                                 }
                                 addJavascriptInterface(jsBridge, "AndroidMiniProgramBridge")
 
@@ -1418,6 +1467,7 @@ internal fun MiniProgramHostScreen(
                                                 host = uri.host,
                                                 rawPath = uri.encodedPath,
                                                 allowedSubdirectory = activeSession.localBundleSubdirectory,
+                                                allowAnySubdirectory = activeSession.localBundleSubdirectory != null,
                                             )
                                         ) {
                                             is LocalAssetRouteResult.Rejected -> {
@@ -1505,6 +1555,14 @@ internal fun MiniProgramHostScreen(
                                         view?.evaluateJavascript(MiniProgramRuntime.BRIDGE_BOOTSTRAP_JS, null)
                                     }
 
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        // Install window.wx before first-paint page scripts can call sync APIs.
+                                        if (!disposed.get()) {
+                                            view?.evaluateJavascript(MiniProgramRuntime.BRIDGE_BOOTSTRAP_JS, null)
+                                        }
+                                    }
+
                                     override fun onReceivedError(
                                         view: WebView?,
                                         request: WebResourceRequest?,
@@ -1527,6 +1585,7 @@ internal fun MiniProgramHostScreen(
                                                 host = uri.host,
                                                 rawPath = uri.encodedPath,
                                                 allowedSubdirectory = activeSession.localBundleSubdirectory,
+                                                allowAnySubdirectory = activeSession.localBundleSubdirectory != null,
                                             )
                                             return route !is LocalAssetRouteResult.Resolved
                                         }
@@ -1709,4 +1768,22 @@ private fun teardownWebViewSafely(webView: WebView) {
     runCatching { webView.removeAllViews() }
     runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
     runCatching { webView.destroy() }
+}
+
+/** Shared system-info payload for async `wx.getSystemInfo` and sync `wx.getSystemInfoSync`. */
+private fun buildMiniProgramSystemInfo(ctx: Context): JSONObject {
+    val dm = ctx.resources.displayMetrics
+    return JSONObject().apply {
+        put("brand", Build.BRAND)
+        put("model", Build.MODEL)
+        put("system", "Android ${Build.VERSION.RELEASE}")
+        put("platform", "android")
+        put("pixelRatio", dm.density.toDouble())
+        put("screenWidth", (dm.widthPixels / dm.density).toInt())
+        put("screenHeight", (dm.heightPixels / dm.density).toInt())
+        put("windowWidth", (dm.widthPixels / dm.density).toInt())
+        put("windowHeight", (dm.heightPixels / dm.density).toInt())
+        put("language", java.util.Locale.getDefault().toLanguageTag())
+        put("SDKVersion", "3.4.0")
+    }
 }

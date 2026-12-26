@@ -3,7 +3,63 @@ package dev.agentwechat.litetalk.miniprogram
 import android.content.Context
 import android.util.Base64
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.File
+
+/**
+ * Preserves WeChat storage JSON value types (string / number / boolean /
+ * object / array / null) across SharedPreferences strings. Legacy raw strings
+ * written before this codec remain readable as strings.
+ */
+internal data class MiniProgramStoredValue(val value: Any?)
+
+internal object MiniProgramStorageCodec {
+    private const val PREFIX = "xmjson1:"
+
+    fun encodeValue(data: Any?): String {
+        val (type, value) = when (data) {
+            null, JSONObject.NULL -> "null" to JSONObject.NULL
+            is JSONObject -> "object" to data
+            is JSONArray -> "array" to data
+            is Boolean -> "boolean" to data
+            is Number -> "number" to data
+            is String -> "string" to data
+            else -> "string" to data.toString()
+        }
+        return PREFIX + JSONObject().put("type", type).put("value", value).toString()
+    }
+
+    fun decodeStored(stored: String?): MiniProgramStoredValue? {
+        if (stored == null) return null
+        if (!stored.startsWith(PREFIX)) return MiniProgramStoredValue(stored)
+        val envelope = runCatching { JSONObject(stored.removePrefix(PREFIX)) }.getOrNull() ?: return null
+        return when (val type = envelope.optString("type")) {
+            "null" -> MiniProgramStoredValue(JSONObject.NULL)
+            "string" -> MiniProgramStoredValue(envelope.optString("value"))
+            "boolean" -> MiniProgramStoredValue(envelope.optBoolean("value"))
+            "number" -> {
+                val raw = envelope.opt("value")
+                val number: Number = when (raw) {
+                    is Int, is Long, is Double, is Float -> raw as Number
+                    is java.math.BigDecimal -> {
+                        if (raw.scale() <= 0) raw.longValueExactOrFallback() else raw.toDouble()
+                    }
+                    is Number -> raw.toDouble()
+                    else -> 0
+                }
+                MiniProgramStoredValue(number)
+            }
+            "object" -> MiniProgramStoredValue(envelope.optJSONObject("value") ?: JSONObject())
+            "array" -> MiniProgramStoredValue(envelope.optJSONArray("value") ?: JSONArray())
+            else -> if (type.isEmpty()) null else MiniProgramStoredValue(stored)
+        }
+    }
+
+    private fun java.math.BigDecimal.longValueExactOrFallback(): Number = runCatching {
+        val long = longValueExact()
+        if (long in Int.MIN_VALUE..Int.MAX_VALUE) long.toInt() else long
+    }.getOrElse { toDouble() }
+}
 
 internal data class MiniProgramLaunchParams(
     val appId: String,
@@ -360,6 +416,49 @@ internal object MiniProgramRuntime {
                     }
                 })(directMethods[i]);
             }
+
+            // Synchronous WeChat APIs executed directly on the JavaBridge thread.
+            function callWxSync(method, params) {
+                try {
+                    var raw = AndroidMiniProgramBridge.invokeSync(String(method || ''), JSON.stringify(params || {}));
+                    return JSON.parse(raw || '{}');
+                } catch (e) {
+                    return { error: String(e), errMsg: String(method || '') + ':fail' };
+                }
+            }
+            function syncFailure(method, res) {
+                var msg = (res && (res.error || res.errMsg)) || (method + ':fail');
+                var err = new Error(String(msg));
+                err.errMsg = String(msg);
+                throw err;
+            }
+            wxObj.getSystemInfoSync = function() {
+                var res = callWxSync('getSystemInfoSync', {});
+                if (res && res.data && typeof res.data === 'object') return res.data;
+                if (res && res.error) syncFailure('getSystemInfoSync', res);
+                return {};
+            };
+            wxObj.setStorageSync = function(key, data) {
+                var res = callWxSync('setStorageSync', {
+                    key: key == null ? '' : String(key),
+                    data: data === undefined ? null : data
+                });
+                if (!res || res.error) syncFailure('setStorageSync', res);
+            };
+            wxObj.getStorageSync = function(key) {
+                var res = callWxSync('getStorageSync', { key: key == null ? '' : String(key) });
+                if (!res || res.error) syncFailure('getStorageSync', res);
+                var v = res.data;
+                return (v === null || v === undefined) ? '' : v;
+            };
+            wxObj.removeStorageSync = function(key) {
+                var res = callWxSync('removeStorageSync', { key: key == null ? '' : String(key) });
+                if (!res || res.error) syncFailure('removeStorageSync', res);
+            };
+            wxObj.clearStorageSync = function() {
+                var res = callWxSync('clearStorageSync', {});
+                if (!res || res.error) syncFailure('clearStorageSync', res);
+            };
 
             function unsupportedContext(ctxMethod, ops) {
                 window.__xmInvokeBridge(ctxMethod, {}).catch(function() {});
