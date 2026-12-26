@@ -12,19 +12,49 @@ Fixtures/     shared test fixtures the Rust core embeds
 docs/         architecture notes and the Android feasibility report
 ```
 
-## Status: M2 messaging foundation, M3 reads, M4 bounded files, M5 forward/favorite/typing wiring
+## Status: Build 145 parity + Android feature batches + Track 1–3 integration (2026-12-26)
 
-Updated 2026-12-19. Android independently connects through the shared Rust core.
-It now has a SQLite message timeline and cursor, text outbox and controlled durable
-drafts, local message search, read-only contacts/cloud favorites/Moments (including
-author pages), settings and account selection, inert rich-card text, explicit
-static-image/voice previews, and a bounded ordinary-file download/SAF export path.
-These are partial implementations; full iOS parity remains open. See the detailed
-[source and acceptance matrix](../docs/android/PARITY.md).
+Updated 2026-12-26. Android independently connects through the shared Rust core.
+This integration branch (`feat/android-parity-integration`, based on `dev2ios @
+2c755576`) merges the baseline Android compile fixes and Track 1–3 work:
+Rust→Android JNI bridges and bounded remote image cache, PiliPlus Media3 and
+search/settings parity, bundled offline mini-programs, on-device Chinese OCR,
+and MediaStore/SAF batch media export. The source tree now covers five-tab shell,
+rich messaging/media/calls/contacts/groups/Moments/favorites/payments/WebView/
+mini-programs/PiliPlus/OCR/export in source, with remaining parity gaps tracked in
+the detailed [source and acceptance matrix](../docs/android/PARITY.md). **D0–D4
+evidence levels**: D0 not implemented/unreachable · D1 source-wired (no current
+HEAD device evidence) · D2 host unit tests · D3 device-instrument snapshot only
+(2026-12-21 M26) · D4 live-account online acceptance (none yet). All acceptance
+boxes remain unchecked; full iOS parity is not claimed.
 
-`assembleDebug` and `assembleDebugAndroidTest` succeed. Every suite in the
-current `androidTest` source tree (33 suites, 348 tests) has a device pass on
-Samsung RFCW70RX3VA:
+### Current host verification on this branch (not a device pass)
+
+- `cargo test --workspace` (in `rust/`): **811 passed / 0 failed / 0 ignored**
+  after fixing the inherited `dev2ios` `chat_migration.rs` test compile error
+  (`MigrationCoordinator::default()`).
+- `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools ./gradlew testDebugUnitTest assembleDebug`:
+  **BUILD SUCCESSFUL**; `TEST-*.xml` reports 106 files / **1,394 tests / 0
+  failures / 0 errors / 0 skipped**.
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, **99,602,083 bytes
+  (94.99 MiB)**, arm64-v8a.
+- Scripts: `python3 ../android/scripts/check_feature_action_bindings.py` (OK),
+  `python3 ../android/scripts/i18n_translations.py --check` (OK),
+  `git diff --check` (clean).
+- Static counts at this HEAD: main Kotlin 339 files / 111,155 lines;
+  `androidTest` 49 files / 568 `@Test`; host `src/test` 105 files / 1,394 `@Test`.
+  Track 1 removed the 0-reference legacy `calls/`、`payments/`、`notify/` packages
+  and their tests.
+
+This is compilation, host-unit and static verification only. It is **not** a
+device-instrument run and **not** live WeChat online acceptance.
+
+### 2026-12-19 baseline snapshot (historical)
+
+At the 2026-12-19 baseline, `assembleDebug` and `assembleDebugAndroidTest`
+succeeded and every suite in the then-current `androidTest` source tree (33
+suites, 348 tests) had a device pass on Samsung RFCW70RX3VA. The table below is
+that historical snapshot, not the current tree:
 
 | Instrumented suite | Device-passed tests |
 | --- | ---: |
@@ -63,7 +93,7 @@ Samsung RFCW70RX3VA:
 | pyui/PyPrimitivesTest (Compose) | 19 |
 | **Total** | **348** |
 
-How the 348 were run, and what that evidence does not cover:
+How the 348 were run in the 2026-12-19 snapshot, and what that evidence does not cover:
 
 - The 32 non-Compose suites (329 tests) passed in one uninterrupted
   `am instrument` run.
@@ -72,8 +102,12 @@ How the 348 were run, and what that evidence does not cover:
   whole-package runs were interrupted when another app took the foreground and
   the app had to be released. No test failed; the split is foreground
   contention, not a product result.
-- `cargo test --workspace` in `rust/` passes 536 tests (370 protocol bridge,
-  60 favorites, 52 compat, 48 moments, 4 payments, 2 rpc), 0 failed.
+- `cargo test --workspace` in `rust/` passed 536 tests at that 2026-12-19
+  snapshot (370 protocol bridge, 60 favorites, 52 compat, 48 moments, 4
+  payments, 2 rpc), 0 failed. Later snapshots: 2026-12-20 (34 suites / 351
+  instrument tests, Rust 796) and 2026-12-21 M26 (61 suites / 734 instrument
+  tests, host 1,395, Rust 796); the current integration branch host run is
+  811 Rust tests / 1,394 host unit tests, with no new device run.
 - One test source was corrected in this round: `ReadReceiptTest` passed
   positional arguments that landed in `ChatRow.delivery` after that field was
   added, so it now uses named arguments. No production code was changed for it.
@@ -87,11 +121,75 @@ Earlier hardware evidence on Samsung SM-F9460 / Android 16 / arm64 included the
 native loopback, Keystore callbacks, WXGF 32×24 software-HEVC fallback, real QR
 enrollment, and resume with an empty sync response. It did not prove a populated
 inbox. A malformed synthetic route only exercised rejection UI and was removed.
-No new real message sending, network media download, cloud mutation, populated
-Moments content, or online process-restart recovery is claimed here. The current
-scope still lacks media sending, stickers, calls, private conversations, complete
-notifications/background push, and most contact/group/favorites/Moments/payment
-writes. Large WXGF, other vendors/API levels and emulator ABIs need device evidence.
+The latest recorded full device snapshot remains **2026-12-21 M26** (59
+non-Compose suites 713 tests + Compose 2 + PyPrimitives 19 = 61 suites / 734
+tests on SM-F9460 / Android 16 / arm64 / RFCW70RX3VA); it covers only that
+snapshot, not the current HEAD. Instrument tests cover local state, request
+construction, receipt parsing, permission/boundary rejection and Compose
+semantics; they do **not** prove any live-account send, forward, favorite write,
+Moments publish, payment, call, media download, migration or notification flow.
+
+### Current capability map (2026-12-26 integration, D1 unless noted)
+
+- **Shell & navigation:** five tabs (消息 / 通讯录 / 发现 / PiliPlus / 我) in
+  `WorkspaceShell.kt`; sign-in/QR/alias/account operations; zh/en/system language
+  preferences and settings pages (`D1`). iOS-style standalone Favorites/Moments
+  pages are reached through Discover/Me entries rather than one-to-one tabs.
+- **Messaging & storage:** SQLite timeline/cursor/outbox/drafts, local search,
+  event-driven foreground push (`start_push`/`takePushEvents`/`drainPush`,
+  polling fallback), quote/partial quote, recall/pat, mentions, typing, media/
+  file/voice/sticker sending, forwarded records, Markdown/LaTeX, translation/
+  OCR, and batch media export (`D1`/`D2`). Background delivery is an opt-in
+  `LiteTalkSyncService` (`dataSync` foreground service, ~15 s passive tick), not
+  FCM/vendor push; leaving the foreground still pauses the session.
+- **Calls & peripherals:** 1:1 audio/video, conference `create_conference`/
+  `join_conference`, Telecom ConnectionService, incoming/outgoing RingBack and
+  settings, Hearing-Aid assistant, PiP UI (`D1`). **PiP foreground-service
+  keepalive is still missing**: Track 1 deleted the 0-reference
+  `calls/video/CallVideoForegroundService.kt` that was never registered in the
+  Manifest; registering/starting it is a follow-up.
+- **Reactions & favorites:** Moments rich composer/interactions/sealed archive
+  (`MomentsSealedArchive`), cloud favorites management/notes, and local
+  favorites source (`D1`). Some standalone panels (`LocalFavoritesScreen`,
+  `FavoriteCatalogScreen`, `EmojiStorePanel`, `MeServicesPanel`, `TopStoryPanel`,
+  `GlobalSearchPanel`, `StickerHost`) exist in source but their main entry
+  points were removed by `1e1cca60` and are currently unreachable.
+- **Ecosystem:** Official Accounts + GetA8Key WebViewer, `web/` and `webview/`
+  dual-track kept intact (Track 1 non-destructive decision), Channels/TopStory
+  prefix streaming, Ting, text status, WeRun/CardPack, global search, QR scanner
+  basics (`scanner/`; no new UI wiring merged by Track 1), Mini Program host and
+  PiliPlus (`D1`).
+- **Mini Programs (Track 3):** built-in offline assets for Silent Earth (3 files)
+  and HowToLiveBetter (52 files): 3,248,875 bytes (3.10 MiB) uncompressed,
+  1,547,512 bytes (~1.48 MiB) compressed in APK, loaded under the
+  `https://appassets.androidplatform.net/miniprogram/` secure origin; explicit
+  web fallback never silent; host polish and 4 unsupported capabilities
+  explicitly degraded (Mini Game WebGL, RTMP live-pusher, native map overlay,
+  real-time cloud DB Watch). `wx.cloud` covers init/callFunction/CRUD/file URLs
+  over `operateWXData`; still no dual-thread logic/render isolation.
+- **On-device OCR & translation (Track 3):** `com.google.mlkit:text-recognition-chinese:16.0.1`
+  for offline Chinese OCR plus one-tap translation; timeout/cancel and honest
+  unavailable fallback. Contributes ~13.0 MiB on arm64-v8a (ML Kit pipeline
+  11,064,544 B native + bundled models; 13,019,373 bytes / 12.42 MiB compressed
+  in this APK). Remote `ocr_image`/`voice_transcribe` remain available.
+- **PiliPlus (Track 2):** Media3/ExoPlayer 1.5.1 (`media3-exoplayer`,
+  `media3-exoplayer-dash`, `media3-exoplayer-hls`, `media3-ui`) replaces
+  VideoView; DASH+durl and live HLS/FLV, playback speed, danmaku, sleep timer,
+  settings persistence; search six tabs (all/video/user/live/bangumi/article)
+  with pagination; gRPC deliberately not added on Android (REST+JSON+lightweight
+  Protobuf danmaku reader; comment translation/search deferred).
+- **Track 1 JNI & cache:** Rust→Android JNI bridges completed for moments
+  streaming media, push wake, deferred reprojection, direct-route interfaces, and
+  video-stream detail + signal refcount; Build 144 bounded remote image cache
+  (default 24 MiB / 128 entries / 8 MiB per image) replaces emoji/official/
+  topstory/avatar image loading.
+- **CI workflow:** `.github/workflows/release-android-apk.yml` was added by Track
+  1; it has **not been run on any remote**. No push, PR or release has been made
+  for this integration branch.
+- **Integration wiring:** `ChatScreen.kt` now passes its existing `readFile`
+  callback into `ConversationMediaShelfDialog` (commit `141653f8`) so the Track 3
+  SAF directory batch-export path can stream ordinary chat files instead of
+  skipping them. MediaStore export still skips ordinary files by design.
 
 ## Prerequisites
 
@@ -217,16 +315,20 @@ logs replies or credentials.
 ## Compose surface and signed-in workspace (M2)
 
 `MainActivity` offers saved-account selection and per-device aliases, appearance
-(system/light/dark), text-size preferences, permission status/system-settings
-links, and the QR entry. Native diagnostics remain available. Malformed preference
-types fall back through `AppPreferences`; the new regression suite is compiled
-but not device-run.
+(system/light/dark), language and text-size preferences, permission status/
+system-settings links, and the QR entry. Native diagnostics remain available.
+Malformed preference types fall back through `AppPreferences`; `AppPreferencesTest`
+was included in the 2026-12-21 M26 device run, but the current HEAD has no new
+device run.
 
 `InboxController` reopens the accepted route/vault binding, resumes from its
 persisted SQLite cursor, then atomically commits each sync page and cursor before
 publishing it. It retains the foreground session, catches up in batches of 50
-pages and syncs every three seconds when caught up. Leaving the foreground closes
-the connection. This is polling, not a completed long-lived push/background design.
+pages, consumes `start_push`/`foreground_sync`/`takePushEvents`/`drainPush`, and
+falls back to a three-second sync when caught up. Leaving the foreground still
+pauses the connection; background delivery requires the user to enable the
+opt-in `LiteTalkSyncService` (`dataSync` foreground service, ~15 s passive tick).
+There is no FCM or vendor push, so process-kill/offline delivery is not provided.
 
 `MessageStore` scopes records by account/thread, retains opaque projections and
 read/deferred/recall metadata, and records outbox attempts before submission.
@@ -238,34 +340,45 @@ dispose. Chat history uses keyset reads with a 1000-message window and a separat
 scroll to and highlight a target in the latest 1000-message range.
 
 `ChatScreen` renders selectable safe card metadata and explicit unsupported states.
-Static image and finalized voice reads are bound to current stored messages and
-the active account/session. `MediaReader` admits bounded static previews and PCM
-WAVE; the dialog exposes explicit preview/play actions. Recall/payload or lease
-changes invalidate previews; these UI/network transitions still need end-to-end
-verification. Text-send wiring exists, but actual online sending is unverified.
-Device approval, route refresh and full authorization-removal flows remain open.
+It now wires rich messaging (quote/recall/pat/mentions/media/voice/stickers/
+forwarded records), media shelf batch export, translation/OCR, and the
+conversation tools panels. Static image and finalized voice reads are bound to
+current stored messages and the active account/session. `MediaReader` admits
+bounded static previews and PCM WAVE; recall/payload or lease changes invalidate
+previews. Text-send wiring exists, but actual online sending is unverified.
+Account connection panels cover saved-device status, route refresh/coverage/TCP
+probe, logout journal and removal (`D1`), while these flows still need current
+HEAD device/online acceptance.
 
 ## M3 — read features and guarded text favorite creation
 
 Contacts support directory paging, classification/search, names/details, labels,
-OpenIM and partial roster reads. `ContactDirectoryStore` is an account-isolated
-SQLite presentation cache with allowlisted profile fields and timestamps: a
-complete ordinary-directory snapshot may remove absent ordinary IDs; partial
-OpenIM reads only merge. Cached data never grants send authority or proves current
-membership. Its six cache tests passed on device.
+OpenIM and partial roster reads, plus friend requests, contact writes (remark/
+description/tags/privacy/block/delete), group creation and group management
+(`D1`; see the capability map above). `ContactDirectoryStore` is an account-
+isolated SQLite presentation cache with allowlisted profile fields and
+timestamps: a complete ordinary-directory snapshot may remove absent ordinary
+IDs; partial OpenIM reads only merge. Cached data never grants send authority or
+proves current membership. Its six cache tests passed in earlier device runs.
 
 Cloud favorites support read paging/details and filtering of loaded records.
 Pure-text create is wired through `CloudFavoriteCreate`: account-scoped durable
 journal, persist-before-call, one in-flight operation and uncertainty lockout.
-Its six journal/state tests are part of the 70 device-passed tests, but no actual
-cloud mutation was performed for acceptance. Other favorite edits/deletes and
-structured notes remain open.
+`CloudFavoritesScreen` additionally wires save-link, edit text/link, tags and
+batch tags, attachments and `fetchAsset`; `CloudNoteEditorScreen`/`FavoriteNotes`
+wire structured cloud-note editing and upload. Its six journal/state tests were
+part of earlier device runs, but no actual cloud mutation was performed for
+acceptance; local favorites source exists but its standalone entry is currently
+unreachable (`D1`/wiring gap).
 
 Moments support feed/refresh/more/details and separate author pages with exact
 unsigned cursors, account/author validation and stale-response cancellation.
-Fourteen model/state tests passed on device; real online content and media remain
-unverified. Posting, likes/comments mutations and durable Moments archives are
-not complete.
+`MomentsWritePanels` wires rich posting (links/articles/music/Ting/mini-program/
+Channels + visibility/location), likes/comments/replies/deletions and the
+interactions inbox; `MomentsSealedArchive` wires Keystore-sealed retained archive;
+`InboxController` + Track 1 JNI wire moments streaming media downloads.
+Fourteen earlier model/state tests passed on device, but current-HEAD real online
+content, mutation and media delivery remain unverified (`D1`).
 
 ## M4 — bounded ordinary-file reads and explicit export
 
@@ -282,8 +395,12 @@ explicit and lifecycle/cancellation cleanup removes incomplete artifacts. The
 five-test MessageFileReader suite covers admission/name/receipt/JNI boundaries and
 passed on device. Real network download, SAF provider behavior,
 cancellation/recall/lease transitions and end-to-end export remain open.
-Video/original-image FD plumbing is not a complete product download flow. Media
-sending, sticker pipelines and a full cache/task center are still missing.
+Media sending (picture/original/video/original/voice/file/from-FD/sticker),
+sticker picker/maker source, bounded remote image cache, and Track 3 batch media
+export (MediaStore + SAF directory with progress/cancel/cleanup) are now source-
+wired; integration commit `141653f8` passes `readFile` at the `ChatScreen` media
+shelf call site so SAF can stream ordinary files. A full task center and device/
+online export acceptance are still missing (`D0`/`D1`).
 
 For subsequent device checks, use `adb install -r` for both APKs and run
 `adb shell am instrument -w dev.agentwechat.litetalk.test/androidx.test.runner.AndroidJUnitRunner`.
@@ -309,31 +426,51 @@ unsupported source is blocked with a reason. The target picker is host-provided
 `runFavorite` dispatches on `favoriteDecision` to the text, link, location,
 chat-image and chat-video `cloud_favorite_write` constructors. Delete,
 edit-text, edit-link, set-tags, batch-delete and batch-add-tags constructors
-exist in `ChatRequests` but have no UI entry yet.
+exist in `ChatRequests`, and `CloudFavoritesScreen` now exposes edit-text,
+edit-link, single delete and tag/batch-tag entry points; batch-delete UI and the
+catalog/batch panels still need wiring, and no online mutation is verified.
 
 `TypingIndicatorController` (5 s refresh, 6 s idle stop) drives
 `InboxController.sendTyping` → `send_typing` as best effort; a failure never
 blocks input or sending.
 
-All three are covered by request-construction and state tests only. No online
-forward, favorite mutation or typing delivery has been observed on a device.
+All three have request-construction/state coverage (Track 1–3 add more host
+tests: 1,394 host unit tests on this branch), but no online forward, favorite
+mutation or typing delivery has been observed on a device.
 
 ## Roadmap
 
-1. **M1 — session foundation:** QR/Keystore/native session paths have historical
-   hardware evidence; complete recovery and account-management edge cases remain.
-2. **M2 — messaging foundation (partial):** SQLite timeline, cursor/outbox/drafts,
-   text-send wiring and local search exist; online populated-message and send/
-   restart acceptance, unread behavior and full receive scheduling remain open.
-3. **M3 — features (partial):** contacts/favorites/Moments reads, author pages,
-   settings and guarded text-favorite creation are wired; full content/media and
-   mutation acceptance and all remaining iOS feature groups are tracked in PARITY.
-4. **M4 — files/media (partial):** bounded ordinary-file staging/SAF export plus
-   explicit image/voice readers exist and their regression suites now have
-   device passes; network/lifecycle/export acceptance is still required.
-5. **M5 — forward/favorite/typing (request level):** classification, request
-   construction and host wiring exist with device-passed tests; no online
-   forward, favorite mutation or typing delivery is verified.
+The 2026-12-21 M26 device run (61 suites / 734 tests) is the last recorded
+full device baseline; 2026-12-22–26 feature batches and Track 1–3 are source-
+wired but have no current-HEAD device records. Compilation ≠ device pass ≠
+online acceptance.
+
+1. **Current-HEAD device regression:** build `assembleDebug` +
+   `assembleDebugAndroidTest`, install with `adb install -r`, and record the new
+   suite/test/failure counts (do not reuse the 734-test M26 snapshot).
+2. **Track 1 follow-up:** verify moments streaming media, push wake/deferred
+   reprojection, direct-route interfaces, bounded remote image cache limits and
+   cleanup; implement/register PiP foreground-service keepalive; verify web/ +
+   webview/ dual-track and scanner basics.
+3. **Track 2 follow-up:** device-test PiliPlus Media3 playback (DASH/HLS/FLV/
+   durl), speed/danmaku/sleep timer/settings persistence and six-tab search
+   pagination; live Bilibili login/playback/WeChat share; keep gRPC iOS-only and
+   evaluate comment translation/search later.
+4. **Track 3 follow-up:** device-test both bundled mini-programs, the four
+   explicit unsupported-capability degradations, on-device OCR permission/timeout/
+   missing-runtime fallback and one-tap translation, and MediaStore/SAF batch
+   export including ordinary-file `readFile` streaming, cancel and partial cleanup.
+5. **Online acceptance matrix:** real WeChat account send/recall/forward/favorite
+   write/Moments publish/payment/call/LAN migration/notifications, recorded with
+   commit, device, API, account type, expected/actual and redacted logs.
+6. **Deferred wiring gaps:** chat migration `ChatMigrationScreen` must persist
+   drained `messages`/`mediaImports` through `onImportBatch`/`onCacheMedia`;
+   Discover Moments red dot (`MomentsFeedReadState`); unreachable standalone
+   panels (`LocalFavoritesScreen`, `FavoriteCatalogScreen`, `EmojiStorePanel`,
+   `MeServicesPanel`, `TopStoryPanel`, `GlobalSearchPanel`, `StickerHost`) either
+   reattach entry points or be explicitly removed; mini-program dual-thread logic/
+   render isolation, WebGL mini-games, RTMP live-pusher, native map/camera overlay
+   and real-time cloud DB Watch remain D0.
 
 ## Feasibility background
 

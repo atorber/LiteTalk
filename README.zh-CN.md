@@ -159,20 +159,21 @@
 
 ## 当前缺口与部分支持
 
-- **Android 与 iOS 功能及实现深度差异：** 双端均复用同一套 Rust 协议核心，均内置示例小程序（**寂静地球**与**更好生活指南**），并已在通话/彩铃/画中画/听障助听外围、朋友圈富内容发表与本地加密留存归档、视频号/看一看前缀实时解密边下边播，以及 PiliPlus 核心播放与离线缓存能力上完成主要对齐；当前仍存在的实现深度差异主要集中在：
-  - *小程序宿主运行时：* iOS 采用完整的 Service 逻辑层 + Page 渲染层双运行时，涵盖原生组件覆盖层、相机/RTMP 直播推流、地图扩展、OffscreenCanvas/Worker 及全套 `wx.cloud`；Android 采用单 WebView 轻量宿主，已覆盖基础本地 JSAPI、页面栈、原生手机号授权弹窗、`wx.cloud`（基于 `operateWXData` 的云函数/云数据库/临时文件链接）、BLE 蓝牙主模式 GATT、定位、媒体选择与弹窗桥接，尚无双线程逻辑/渲染隔离、RTMP 推流与地图/相机原生组件覆盖层。
-  - *PiliPlus 协议深度：* 双端均已覆盖推荐、番剧、动态、私信、搜索、登录、Protobuf 分段与 Canvas 弹幕、直播间 WebSocket 实时弹幕、SponsorBlock 空降助手、睡眠定时、原生专栏阅读、带后台保活通知的 HTTP `Range` 断点续传离线缓存与局域网 DLNA 投屏；iOS 版额外提供 HTTP/2 gRPC 扩展接口。
+- **Android 与 iOS 功能及实现深度差异：** 双端均复用同一套 Rust 协议核心；Android 已在源码层接入通话/彩铃/画中画/听障助听外围、朋友圈富内容发表与 Keystore 密封留存归档、视频号/看一看前缀实时解密边下边播，以及 PiliPlus 核心播放/离线缓存/DLNA/弹幕/睡眠定时/专栏等能力；**除 2026-12-21 M26 真机 instrument 快照（61 套 734 项，仅覆盖当时提交）外，这些能力尚未完成当前 HEAD 的真机与在线账号验收**（2026-12-26 集成分支 `feat/android-parity-integration` 合入 Track 1–3 后仅完成宿主构建与单测：Rust `cargo test --workspace` 811 项、Android 宿主单测 1,394 项、`assembleDebug` 成功；没有新的真机 instrument，也没有在线端到端验收）。当前仍存在的实现深度差异主要集中在：
+  - *小程序宿主运行时：* iOS 采用完整的 Service 逻辑层 + Page 渲染层双运行时，涵盖原生组件覆盖层、相机/RTMP 直播推流、地图扩展、OffscreenCanvas/Worker 及全套 `wx.cloud`；Android 采用单 WebView 轻量宿主，已覆盖基础本地 JSAPI、页面栈、原生手机号授权弹窗、`wx.cloud`（基于 `operateWXData` 的云函数/云数据库 CRUD/临时文件 URL，**无实时 Watch**）、BLE 蓝牙主模式 GATT、定位、媒体选择与弹窗桥接；**寂静地球（3 文件）与更好生活指南（52 文件）已由 Track 3 打包为本地离线资产（3.10 MiB 未压缩、APK 内约 1.48 MiB，`https://appassets.androidplatform.net/miniprogram/` 安全域）**，网页版仅作显式降级，4 类不支持能力（WebGL 小游戏、RTMP 推流、原生地图覆盖层、云数据库实时 Watch）已做显式降级；仍缺双线程逻辑/渲染隔离、WebGL 小游戏宿主、RTMP 直播推流与地图/相机原生组件覆盖层。
+  - *PiliPlus 协议深度：* 双端均已覆盖推荐、番剧、动态、私信、搜索、登录、Protobuf 分段与 Canvas 弹幕、直播间 WebSocket 实时弹幕、SponsorBlock 空降助手、睡眠定时、原生专栏阅读、带后台保活通知的 HTTP `Range` 断点续传离线缓存与局域网 DLNA 投屏；**Android Track 2 已将播放内核升级为 Media3/ExoPlayer 1.5.1（DASH+durl、直播 HLS/FLV 播放、倍速/弹幕/睡眠定时/设置持久化），并补齐搜索六页签（综合/视频/UP 主/直播/番剧/专栏）分页与高阶设置；协议层决定不引入 gRPC（REST+JSON+轻量 Protobuf 弹幕读取器覆盖核心体验，评论翻译/搜索留后续）**；iOS 版额外提供 HTTP/2 gRPC 扩展接口。
+- **Android 集成分支（2026-12-26）：** Track 1 已补齐 Rust→Android JNI 桥接（朋友圈流式媒体下载、push wake、deferred 重投影、直连路由接口、视频流详情 + signal refcount）、新增 Build 144 有界远程图片缓存（默认 24 MiB / 128 项 / 单图 8 MiB）、删除 0 引用遗留 `calls/`、`payments/`、`notify/` 包并加入 `.github/workflows/release-android-apk.yml`（未在远端运行）；`web/` 与 `webview/` 双轨保留，`scanner/` 未合并新 UI 接线。Track 3 补齐离线小程序、端侧中文 OCR（`com.google.mlkit:text-recognition-chinese:16.0.1`，arm64-v8a 体积增量约 13.0 MiB）+ 一键翻译、MediaStore/SAF 批量导出，并在集成期于 `ChatScreen` 调用点补传 `readFile` 启用 SAF 普通文件流式导出。基线 `dev2ios @ 2c755576` 的 3 文件 5 处编译错误与 `MiniProgramRuntimeTest` 编译阻塞已在集成分支修复。以上均为源码接入（D1/D2）与宿主验证，所有在线验收框保持未勾选，详细证据见 [`docs/android/PARITY.md`](docs/android/PARITY.md)。
 - **200+ 双端逆向 CGI 的在线集成测试与多账号实测覆盖：** 仓库已具备较扎实的离线协议与状态机单测基线（覆盖 Rust workspace、Android 主机单测与真机插桩用例及 iOS 离线检查套件），但仍缺乏针对真实微信在线网关的自动化集成测试，以及跨账号类型、风控态与地区的全量实测（尤其是 `cat1_ext`、`ecosystem_ext` 云端写入、朋友圈发帖边界、收藏云端写入与 OpenIM 变更操作）。
 - **复杂小程序与重度小游戏兼容性：** 在 **iOS 双运行时宿主**上，采用 **Skyline** 原生渲染的生产级小程序、复杂异步分包与动态外部插件脚本（`loadJsFiles`）、云函数长轮询及重度 Unity/WebGL 小游戏，在宿主 API 与渲染边界上与官方微信仍有兼容性缺口；在 **Android 单 WebView 宿主**上，则存在更早一层边界，尚不支持双线程逻辑/渲染隔离、WebGL 小游戏宿主、云数据库实时 Watch 以及 RTMP 直播推流与原生地图覆盖层组件。
-- **聊天记录迁移范围：** 目前已实现模拟 macOS 接收端从手机微信单向导入聊天记录；冷门附件/特殊 AppMsg 记录格式及异常断点续传场景仍需更多真机验证。
+- **聊天记录迁移范围：** **iOS** 已支持从手机微信单向导入并更新本地 SQLite；**Android 当前可达入口 `ChatMigrationScreen` 只接入二维码解析、启动/轮询/取消与局域网接收端传输 UI，`poll` 返回的 messages/mediaImports 尚未消费并写入 MessageStore/媒体缓存**。冷门附件/特殊 AppMsg 记录格式及异常断点续传场景仍需更多真机验证。
 - **企业微信（OpenIM）与生态细节对齐：** 部分 OpenIM 好友同意/同步边界情况、听一听朋友推荐细节以及少见原生模板卡片解析与官方微信仍有局部差异。
 - **支付仅覆盖接收与查询：** 红包、转账、群收款目前仅支持接收、查询、拆开/收款/退还（附本地防重放保护）及状态通知，不涵盖主动发钱操作。
-- **移动端后台运行与离线推送限制（iOS & Android）：** 双端均无法接入腾讯官方系统推送通道。**iOS 端**不持有腾讯官方 APNs / PushKit 推送证书，仅在系统挂起应用前的存活窗口维持原连接心跳；**Android 端**同样没有微信官方 FCM 或厂商系统级离线推送（MiPush / HMS / OPPO / vivo Push），后台收信依赖前台常驻服务通知保活，若进程被系统省电策略或后台清理终止，同样无法离线收信，需重开应用同步追平。
+- **移动端后台运行与离线推送限制（iOS & Android）：** 双端均无法接入腾讯官方系统推送通道。**iOS 端**不持有腾讯官方 APNs / PushKit 推送证书，仅在系统挂起应用前的存活窗口维持原连接心跳；**Android 端**同样没有微信官方 FCM 或厂商系统级离线推送（MiPush / HMS / OPPO / vivo Push），后台收信需用户在「设置 → 通知与后台」主动开启 `dataSync` 前台保活服务（约 15 秒被动心跳），且应用离开前台/锁屏时仍可能暂停会话；若进程被系统省电策略或后台清理终止，无法离线收信，需重开应用同步追平。
 
 ## 未支持的功能
 
 - **主动资金转出与钱包/银行卡管理：** 不支持主动发红包、主动发起转账、发起群收款、商户扫码付款，以及微信支付钱包余额、银行卡管理或受生物认证/风控签名保护的 Tenpay 资金写操作。
-- **多人/群组 VoIP 音视频通话：** 目前仅支持 1 对 1 通话，不支持群语音与群视频通话。
+- **多人/群组 VoIP 音视频通话：** iOS 仅支持 1 对 1 通话，不支持群语音与群视频通话；Android 源码已接入 `create_conference`/`join_conference` 与会议视频栅格，但尚未完成双真机/在线验收，暂不列为稳定支持功能。
 - **视频号发布与开播：** 不支持发布视频号动态或发起视频号直播（仅支持浏览与互动）。
 - **账号注册与高敏安全管理：** 不支持新号注册、改密、解封、实名认证与高风险账号申诉找回。
 - **官方通道系统级离线推送（APNs / PushKit / 微信 FCM / 厂商推送）：** 不支持应用被系统终止或彻底挂起后的腾讯官方通道离线推送提醒。
