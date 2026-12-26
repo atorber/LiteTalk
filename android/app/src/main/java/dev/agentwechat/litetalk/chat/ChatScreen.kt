@@ -1325,6 +1325,7 @@ internal fun ChatScreen(
             messages = messages,
             readMedia = readMedia,
             canReadMedia = readMedia != null && mediaLease != 0L,
+            readFile = readFile,
             onOpenMedia = { mediaRowId ->
                 showMediaShelf = false
                 fileID = null
