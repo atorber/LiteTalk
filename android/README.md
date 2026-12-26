@@ -18,7 +18,8 @@ Updated 2026-12-26. Android independently connects through the shared Rust core.
 This integration branch (`feat/android-parity-integration`, based on `dev2ios @
 2c755576`) merges the baseline Android compile fixes and Track 1–3 work:
 Rust→Android JNI bridges and bounded remote image cache, PiliPlus Media3 and
-search/settings parity, bundled offline mini-programs, on-device Chinese OCR,
+reachable search/settings fixes (six-tab WBI paging and the new settings page
+remain D0 unreachable), bundled offline mini-programs, on-device Chinese OCR,
 and MediaStore/SAF batch media export. The source tree now covers five-tab shell,
 rich messaging/media/calls/contacts/groups/Moments/favorites/payments/WebView/
 mini-programs/PiliPlus/OCR/export in source, with remaining parity gaps tracked in
@@ -33,16 +34,17 @@ boxes remain unchecked; full iOS parity is not claimed.
 - `cargo test --workspace` (in `rust/`): **811 passed / 0 failed / 0 ignored**
   after fixing the inherited `dev2ios` `chat_migration.rs` test compile error
   (`MigrationCoordinator::default()`).
-- `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools ./gradlew testDebugUnitTest assembleDebug`:
-  **BUILD SUCCESSFUL**; `TEST-*.xml` reports 106 files / **1,394 tests / 0
-  failures / 0 errors / 0 skipped**.
-- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, **99,602,083 bytes
-  (94.99 MiB)**, arm64-v8a.
+- `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools ./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin`:
+  **BUILD SUCCESSFUL**; `TEST-*.xml` reports 107 files / **1,412 tests / 0
+  failures / 0 errors / 0 skipped**; `androidTest` 50 files / 571 `@Test`
+  compile (compiled only, not run on a device).
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, **99,651,743 bytes
+  (95.04 MiB)**, arm64-v8a (clean rebuild; +49,660 B vs previous 99,602,083 B).
 - Scripts: `python3 ../android/scripts/check_feature_action_bindings.py` (OK),
   `python3 ../android/scripts/i18n_translations.py --check` (OK),
   `git diff --check` (clean).
-- Static counts at this HEAD: main Kotlin 339 files / 111,155 lines;
-  `androidTest` 49 files / 568 `@Test`; host `src/test` 105 files / 1,394 `@Test`.
+- Static counts at this HEAD: main Kotlin 340 files / 112,282 lines;
+  `androidTest` 50 files / 571 `@Test`; host `src/test` 106 files / 1,412 `@Test`.
   Track 1 removed the 0-reference legacy `calls/`、`payments/`、`notify/` packages
   and their tests.
 
@@ -107,7 +109,7 @@ How the 348 were run in the 2026-12-19 snapshot, and what that evidence does not
   payments, 2 rpc), 0 failed. Later snapshots: 2026-12-20 (34 suites / 351
   instrument tests, Rust 796) and 2026-12-21 M26 (61 suites / 734 instrument
   tests, host 1,395, Rust 796); the current integration branch host run is
-  811 Rust tests / 1,394 host unit tests, with no new device run.
+  811 Rust tests / 1,412 host unit tests, with no new device run.
 - One test source was corrected in this round: `ReadReceiptTest` passed
   positional arguments that landed in `ChatRow.delivery` after that field was
   added, so it now uses named arguments. No production code was changed for it.
@@ -136,10 +138,14 @@ Moments publish, payment, call, media download, migration or notification flow.
   preferences and settings pages (`D1`). iOS-style standalone Favorites/Moments
   pages are reached through Discover/Me entries rather than one-to-one tabs.
 - **Messaging & storage:** SQLite timeline/cursor/outbox/drafts, local search,
-  event-driven foreground push (`start_push`/`takePushEvents`/`drainPush`,
-  polling fallback), quote/partial quote, recall/pat, mentions, typing, media/
-  file/voice/sticker sending, forwarded records, Markdown/LaTeX, translation/
-  OCR, and batch media export (`D1`/`D2`). Background delivery is an opt-in
+  event-driven foreground push (`start_push`/`takePushEvents`/`drainPush` plus
+  a `setPushWake` listener registered/unregistered for the foreground
+  generation, and local `deferredCommands()` reprojection via
+  `reprojectDeferred`; polling fallback), quote/partial quote, recall/pat,
+  mentions, typing, media/file/voice/sticker sending, forwarded records,
+  Markdown/LaTeX, translation/OCR (chat image OCR local-first with explicit
+  remote fallback; reachable Settings → 图片 OCR 与翻译 `TranslatePanel`), and
+  batch media export (`D1`/`D2`). Background delivery is an opt-in
   `LiteTalkSyncService` (`dataSync` foreground service, ~15 s passive tick), not
   FCM/vendor push; leaving the foreground still pauses the session.
 - **Calls & peripherals:** 1:1 audio/video, conference `create_conference`/
@@ -169,27 +175,57 @@ Moments publish, payment, call, media download, migration or notification flow.
   over `operateWXData`; still no dual-thread logic/render isolation.
 - **On-device OCR & translation (Track 3):** `com.google.mlkit:text-recognition-chinese:16.0.1`
   for offline Chinese OCR plus one-tap translation; timeout/cancel and honest
-  unavailable fallback. Contributes ~13.0 MiB on arm64-v8a (ML Kit pipeline
-  11,064,544 B native + bundled models; 13,019,373 bytes / 12.42 MiB compressed
+  unavailable fallback. It is reachable in two places: long-press a chat image
+  (local ML Kit first; unavailable/failed/timeout shows a clear message and an
+  explicit "改用远端识别" upload fallback) and Settings → 图片 OCR 与翻译
+  (`TranslatePanel`, with back). Fixed OCR job-generation races, edit-during-
+  translation overwrite and EXIF 5/7 transform order (matrix + androidTest
+  bitmap coverage). Contributes ~13.0 MiB on arm64-v8a (ML Kit pipeline
+  11,064,544 B native + bundled models; 13,019,224 bytes / 12.42 MiB compressed
   in this APK). Remote `ocr_image`/`voice_transcribe` remain available.
 - **PiliPlus (Track 2):** Media3/ExoPlayer 1.5.1 (`media3-exoplayer`,
   `media3-exoplayer-dash`, `media3-exoplayer-hls`, `media3-ui`) replaces
-  VideoView; DASH+durl and live HLS/FLV, playback speed, danmaku, sleep timer,
-  settings persistence; search six tabs (all/video/user/live/bangumi/article)
-  with pagination; gRPC deliberately not added on Android (REST+JSON+lightweight
-  Protobuf danmaku reader; comment translation/search deferred).
+  VideoView. Reachable `PiliPlusTabScreen` playback supports Bilibili DASH
+  direct tracks (`.m4s` etc.) as merged `ProgressiveMediaSource` video/audio
+  sources via `MergingMediaSource` — **not** MPD; only a real `.mpd` uses
+  `DashMediaSource`, and Bilibili MPD manifest support is not claimed. `durl` /
+  separately fetched `streamUrl` stay as explicit fallbacks with visible
+  `onError` retry/web-play UI. Live HLS/FLV are classified explicitly, the live
+  danmaku window follows `danmakuSpeed*1000`, and gesture/dataSaver switches
+  drive controller touch-hide/timeout and ≤480P low-bandwidth selection.
+  Reachable search is the legacy four-tab (video/live/bangumi/article) fixed
+  page-1 non-WBI search. **D0 unreachable:** six-tab paginated WBI search
+  (`PiliPlusSearchScreen`) and the new advanced settings page (`PiliPlusSettings`)
+  live in the uncalled `PiliPlusTab` stack. gRPC is deliberately not added on
+  Android (REST+JSON+lightweight Protobuf danmaku reader; comment
+  translation/search deferred).
 - **Track 1 JNI & cache:** Rust→Android JNI bridges completed for moments
   streaming media, push wake, deferred reprojection, direct-route interfaces, and
-  video-stream detail + signal refcount; Build 144 bounded remote image cache
-  (default 24 MiB / 128 entries / 8 MiB per image) replaces emoji/official/
-  topstory/avatar image loading.
+  video-stream detail + signal refcount. In production, `InboxController` now
+  registers/unregisters the push-wake listener and reprojects stored deferred
+  commands, and `AccountConnectionPanels` validates/refreshes direct profiles
+  with `isDirectProfile`/`prepareDirectProfile`; the video-stream detail /
+  `openVideoStream` wrappers still have **no product player caller (D0)**, and
+  the wake registry is mutex-protected while video-stream error buffers are
+  cleared/NUL-terminated. Build 144 bounded remote image cache (default 24 MiB /
+  128 entries / 8 MiB per image) replaces emoji/official/topstory/avatar and
+  `services/ServicesUi.kt` image loading; bounded reads reject zero-read loops.
 - **CI workflow:** `.github/workflows/release-android-apk.yml` was added by Track
-  1; it has **not been run on any remote**. No push, PR or release has been made
-  for this integration branch.
+  1 and hardened in the second review round: read-only build job
+  (`contents: read`, `persist-credentials: false`) separated from a
+  `contents: write` publish job restricted to manual `workflow_dispatch` on
+  `refs/heads/dev2ios`; `release_tag` passed via `env` and validated against a
+  whitelist regex; all actions pinned to commit SHAs; publish runs are never
+  cancelled by concurrency. It has **not been run on any remote**. No push, PR
+  or release has been made for this integration branch.
 - **Integration wiring:** `ChatScreen.kt` now passes its existing `readFile`
   callback into `ConversationMediaShelfDialog` (commit `141653f8`) so the Track 3
   SAF directory batch-export path can stream ordinary chat files instead of
   skipping them. MediaStore export still skips ordinary files by design.
+  Android 8/9 (API 26–28) MediaStore saves request `WRITE_EXTERNAL_STORAGE`
+  (manifest maxSdkVersion=28) with a SAF alternative; `IS_PENDING` publish
+  updates are checked, early cancellation cannot stick in `Cancelling`, and SAF
+  cleanup failures are recorded in the result summary.
 
 ## Prerequisites
 
@@ -324,8 +360,11 @@ device run.
 `InboxController` reopens the accepted route/vault binding, resumes from its
 persisted SQLite cursor, then atomically commits each sync page and cursor before
 publishing it. It retains the foreground session, catches up in batches of 50
-pages, consumes `start_push`/`foreground_sync`/`takePushEvents`/`drainPush`, and
-falls back to a three-second sync when caught up. Leaving the foreground still
+pages, consumes `start_push`/`foreground_sync`/`takePushEvents`/`drainPush`,
+registers a `setPushWake` listener for the foreground generation (unregistered
+on retire/close), and reprojects stored `deferredCommands()` locally while
+preserving the sync cursor. It falls back to a three-second sync when caught up.
+Leaving the foreground still
 pauses the connection; background delivery requires the user to enable the
 opt-in `LiteTalkSyncService` (`dataSync` foreground service, ~15 s passive tick).
 There is no FCM or vendor push, so process-kill/offline delivery is not provided.
@@ -342,12 +381,18 @@ scroll to and highlight a target in the latest 1000-message range.
 `ChatScreen` renders selectable safe card metadata and explicit unsupported states.
 It now wires rich messaging (quote/recall/pat/mentions/media/voice/stickers/
 forwarded records), media shelf batch export, translation/OCR, and the
-conversation tools panels. Static image and finalized voice reads are bound to
+conversation tools panels. Chat image long-press OCR now tries local ML Kit on
+the decrypted bitmap first, shows an explicit failure/unavailable/timeout prompt,
+and lets the user choose remote `ocr_image` upload fallback; the full
+`TranslatePanel` (text / offline image OCR / web translation) is reachable from
+Settings "图片 OCR 与翻译" with a back handler. Static image and finalized voice reads are bound to
 current stored messages and the active account/session. `MediaReader` admits
 bounded static previews and PCM WAVE; recall/payload or lease changes invalidate
 previews. Text-send wiring exists, but actual online sending is unverified.
 Account connection panels cover saved-device status, route refresh/coverage/TCP
-probe, logout journal and removal (`D1`), while these flows still need current
+probe (now validating profiles with `RustSession.isDirectProfile` and resolving
+the built-in bootstrap via `prepareDirectProfile` when the saved route is not a
+valid profile), logout journal and removal (`D1`), while these flows still need current
 HEAD device/online acceptance.
 
 ## M3 — read features and guarded text favorite creation
@@ -399,7 +444,10 @@ Media sending (picture/original/video/original/voice/file/from-FD/sticker),
 sticker picker/maker source, bounded remote image cache, and Track 3 batch media
 export (MediaStore + SAF directory with progress/cancel/cleanup) are now source-
 wired; integration commit `141653f8` passes `readFile` at the `ChatScreen` media
-shelf call site so SAF can stream ordinary files. A full task center and device/
+shelf call site so SAF can stream ordinary files. Second-round fixes add the
+API 26–28 `WRITE_EXTERNAL_STORAGE` manifest/runtime flow with SAF fallback,
+`IS_PENDING` update result validation, early-cancel completion fallback, and
+recorded SAF cleanup failures. A full task center and device/
 online export acceptance are still missing (`D0`/`D1`).
 
 For subsequent device checks, use `adb install -r` for both APKs and run
@@ -435,7 +483,7 @@ catalog/batch panels still need wiring, and no online mutation is verified.
 blocks input or sending.
 
 All three have request-construction/state coverage (Track 1–3 add more host
-tests: 1,394 host unit tests on this branch), but no online forward, favorite
+tests: 1,412 host unit tests on this branch), but no online forward, favorite
 mutation or typing delivery has been observed on a device.
 
 ## Roadmap
@@ -449,17 +497,26 @@ online acceptance.
    `assembleDebugAndroidTest`, install with `adb install -r`, and record the new
    suite/test/failure counts (do not reuse the 734-test M26 snapshot).
 2. **Track 1 follow-up:** verify moments streaming media, push wake/deferred
-   reprojection, direct-route interfaces, bounded remote image cache limits and
-   cleanup; implement/register PiP foreground-service keepalive; verify web/ +
-   webview/ dual-track and scanner basics.
-3. **Track 2 follow-up:** device-test PiliPlus Media3 playback (DASH/HLS/FLV/
-   durl), speed/danmaku/sleep timer/settings persistence and six-tab search
-   pagination; live Bilibili login/playback/WeChat share; keep gRPC iOS-only and
-   evaluate comment translation/search later.
+   reprojection, push-wake unregister/exit races, direct-route
+   `isDirectProfile`/`prepareDirectProfile` validation, bounded remote image
+   cache limits and cleanup; add a product player caller if video-stream detail
+   / `openVideoStream` is to be claimed; implement/register PiP foreground-
+   service keepalive; verify web/ + webview/ dual-track and scanner basics.
+3. **Track 2 follow-up:** device-test PiliPlus Media3 playback (DASH direct
+   tracks, durl/`streamUrl` fallback, HLS/FLV), onError retry, speed/danmaku/
+   sleep timer/gesture/dataSaver settings persistence and the reachable four-tab
+   search; six-tab paginated WBI search and the new settings page remain D0
+   unreachable (wire them or remove them explicitly); live Bilibili login/
+   playback/WeChat share; keep gRPC iOS-only and evaluate comment
+   translation/search later.
 4. **Track 3 follow-up:** device-test both bundled mini-programs, the four
-   explicit unsupported-capability degradations, on-device OCR permission/timeout/
-   missing-runtime fallback and one-tap translation, and MediaStore/SAF batch
-   export including ordinary-file `readFile` streaming, cancel and partial cleanup.
+   explicit unsupported-capability degradations, synchronous `wx.*` APIs/storage
+   JSON types, runtime local-asset isolation and retry teardown; on-device chat
+   OCR local-first path + explicit remote fallback, Settings `TranslatePanel`
+   entry, EXIF 5/7 bitmap orientation, permission/timeout/missing-runtime
+   degradation and one-tap translation; and MediaStore (including API 26–28
+   permission flow)/SAF batch export including ordinary-file `readFile`
+   streaming, cancel and cleanup-failure reporting.
 5. **Online acceptance matrix:** real WeChat account send/recall/forward/favorite
    write/Moments publish/payment/call/LAN migration/notifications, recorded with
    commit, device, API, account type, expected/actual and redacted logs.
@@ -470,7 +527,11 @@ online acceptance.
    `MeServicesPanel`, `TopStoryPanel`, `GlobalSearchPanel`, `StickerHost`) either
    reattach entry points or be explicitly removed; mini-program dual-thread logic/
    render isolation, WebGL mini-games, RTMP live-pusher, native map/camera overlay
-   and real-time cloud DB Watch remain D0.
+   and real-time cloud DB Watch remain D0. Deferred review items: third-party
+   built-in asset LICENSE/attribution (L-04), hardcoded Chinese i18n sweep
+   (L-05), NotificationCenter alert-policy equivalence tests (L-10), and broader
+   P0/P1 device coverage (Media3 playback, non-zero-handle JNI, Track 3 UI/I/O,
+   MiniProgram WebView/JSAPI, Track 4 historical wiring gaps).
 
 ## Feasibility background
 
