@@ -65,6 +65,7 @@ internal fun PiliPlusVideoScreen(
     val context = LocalContext.current
     val client = rememberPiliClient(context)
     val (defaultQn, _) = rememberPiliDefaultQn(context)
+    val (playerSettings, _) = rememberPiliPlayerSettings(context)
     var nestedBvid by rememberSaveable { mutableStateOf<String?>(null) }
     var nestedAid by rememberSaveable { mutableStateOf(0L) }
 
@@ -83,7 +84,9 @@ internal fun PiliPlusVideoScreen(
     var error by remember(bvid, aid) { mutableStateOf<String?>(null) }
     var detailRetry by remember(bvid, aid) { mutableIntStateOf(0) }
     var pageIndex by rememberSaveable(bvid, aid) { mutableIntStateOf(0) }
-    var qn by rememberSaveable(bvid, aid) { mutableIntStateOf(defaultQn) }
+    var qn by rememberSaveable(bvid, aid) {
+        mutableIntStateOf(PiliPlayUrl.effectiveQuality(defaultQn, playerSettings.dataSaver))
+    }
     var stream by remember(bvid, aid) { mutableStateOf<PiliPlayStream?>(null) }
     var streamLoading by remember(bvid, aid) { mutableStateOf(false) }
     var streamError by remember(bvid, aid) { mutableStateOf<String?>(null) }

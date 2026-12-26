@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.piliplus
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,5 +61,17 @@ class PiliDanmakuFilterTest {
         val rules = PiliDanmakuFilterRules(blockedKeywords = listOf("剧透"))
         assertTrue(PiliDanmakuFilter.keywordBlocked("前方剧透预警", rules))
         assertFalse(PiliDanmakuFilter.keywordBlocked("普通内容", rules))
+    }
+
+    @Test
+    fun liveDanmakuWindowFollowsConfiguredAnimationSpeedInsteadOfFixed6500ms() {
+        // Default 6.5s window; faster speed extends lifetime beyond the old fixed 6500ms.
+        assertEquals(6500L, PiliDanmakuFilter.animationWindowMs(6.5f))
+        assertEquals(10000L, PiliDanmakuFilter.animationWindowMs(10.0f))
+        assertEquals(3000L, PiliDanmakuFilter.animationWindowMs(3.0f))
+        val fastWindow = PiliDanmakuFilter.animationWindowMs(8.0f)
+        assertTrue(7000L <= fastWindow)
+        val slowWindow = PiliDanmakuFilter.animationWindowMs(3.0f)
+        assertFalse(6500L <= slowWindow)
     }
 }

@@ -71,7 +71,7 @@ internal fun PiliPlayerView(
     var speedIndex by remember { mutableIntStateOf(1) }
 
     val spec = remember(stream) {
-        stream?.let { PiliMediaSourceSpec.Progressive(it.url, it.headers) }
+        stream?.let { PiliMedia3Planner.classifyHttpStream(it.url, it.headers) }
     }
 
     Box(

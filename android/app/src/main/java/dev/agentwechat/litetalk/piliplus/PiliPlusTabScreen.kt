@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -1128,6 +1129,10 @@ private fun PiliVideoDetailScreen(
     var loading by remember(initialItem.bvid) { mutableStateOf(true) }
     var showShareDialog by remember { mutableStateOf(false) }
     var shareFeedback by remember { mutableStateOf<String?>(null) }
+    var usingFallback by remember(initialItem.bvid) { mutableStateOf(false) }
+    var playbackError by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
+    var playbackNotice by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
+    var retryNonce by remember(initialItem.bvid) { mutableIntStateOf(0) }
 
     // Sleep timer state
     var sleepTimerMode by remember { mutableStateOf(PiliSleepTimerMode.Off) }
@@ -1147,16 +1152,21 @@ private fun PiliVideoDetailScreen(
     var dlnaStatus by remember { mutableStateOf<String?>(null) }
 
     val videoWebUrl = "https://www.bilibili.com/video/${detail.bvid}"
+    // 省流偏好：优先 480P（qn=32）；未开启时使用用户默认清晰度。
+    val effectiveQn = PiliPlayUrl.effectiveQuality(settingsSnapshot.defaultQuality, playerSettings.dataSaver)
 
     LaunchedEffect(initialItem.bvid) {
         loading = true
+        usingFallback = false
+        playbackError = null
+        playbackNotice = null
         localCachedPath = cacheStore.findCompletedPath(initialItem.bvid)
         val full = runCatching { api.fetchVideoDetail(initialItem.bvid) }.getOrNull() ?: initialItem
         detail = full
         val cid = full.cid
         if (cid > 0L) {
-            streamUrl = runCatching { api.fetchPlayableMp4Url(full.bvid, cid) }.getOrNull()
-            playUrlInfo = runCatching { api.fetchPlayUrlInfo(full.bvid, cid, settingsSnapshot.defaultQuality) }.getOrNull()
+            streamUrl = runCatching { api.fetchPlayableMp4Url(full.bvid, cid, effectiveQn) }.getOrNull()
+            playUrlInfo = runCatching { api.fetchPlayUrlInfo(full.bvid, cid, effectiveQn) }.getOrNull()
             danmaku = runCatching { api.fetchDanmaku(cid, full.aid, full.durationSec) }.getOrDefault(emptyList())
         }
         if (full.aid > 0L) {
@@ -1209,19 +1219,29 @@ private fun PiliVideoDetailScreen(
     }
 
     val playHeaders = remember(api) { api.playHeaders() }
-    val effectiveSourceSpec = remember(localCachedPath, playUrlInfo, playHeaders) {
+    val playbackSelection = remember(localCachedPath, playUrlInfo, streamUrl, playHeaders, playerSettings.dataSaver) {
         val cached = localCachedPath
         if (cached != null) {
-            PiliMediaSourceSpec.LocalFile(cached)
+            PiliPlaybackSelection(PiliMediaSourceSpec.LocalFile(cached))
         } else {
-            val info = playUrlInfo
-            when (val decision = info?.let { PiliPlayUrl.select(it, preferDash = true) }) {
-                is PiliPlayDecision.Dash -> PiliMediaSourceSpec.Dash(decision.videoUrl, decision.audioUrl, playHeaders)
-                is PiliPlayDecision.Progressive -> PiliMediaSourceSpec.Progressive(decision.url, playHeaders)
-                else -> null
-            }
+            PiliPlaybackPlanner.select(
+                info = playUrlInfo,
+                streamUrl = streamUrl,
+                headers = playHeaders,
+                dataSaver = playerSettings.dataSaver,
+            )
         }
     }
+    val effectiveSourceSpec = remember(playbackSelection, usingFallback, playHeaders) {
+        val selection = playbackSelection ?: return@remember null
+        val fallback = selection.fallbackUrl?.takeIf { it.isNotBlank() }
+        if (usingFallback && fallback != null) {
+            PiliMedia3Planner.classifyHttpStream(fallback, playHeaders)
+        } else {
+            selection.spec
+        }
+    }
+    val fallbackUrl = playbackSelection?.fallbackUrl?.takeIf { it.isNotBlank() }
 
     Column(
         modifier = Modifier
@@ -1264,20 +1284,33 @@ private fun PiliVideoDetailScreen(
             when {
                 loading -> CircularProgressIndicator(color = Color.White)
                 effectiveSourceSpec != null -> {
-                    PiliExoPlayerHost(
-                        spec = effectiveSourceSpec,
-                        modifier = Modifier.fillMaxSize(),
-                        autoPlay = settingsSnapshot.autoPlay,
-                        speed = playbackSpeed,
-                        useController = true,
-                        onPlayerChanged = { playerRef = it },
-                        onEnded = {
-                            if (sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
-                                sleepTimerMode = PiliSleepTimerMode.Off
-                                shareFeedback = "本集已播完，睡眠定时已生效"
-                            }
-                        },
-                    )
+                    key(effectiveSourceSpec, retryNonce) {
+                        PiliExoPlayerHost(
+                            spec = effectiveSourceSpec,
+                            modifier = Modifier.fillMaxSize(),
+                            autoPlay = settingsSnapshot.autoPlay,
+                            speed = playbackSpeed,
+                            useController = true,
+                            gesturesEnabled = playerSettings.gestureEnabled,
+                            onPlayerChanged = { playerRef = it },
+                            onEnded = {
+                                if (sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
+                                    sleepTimerMode = PiliSleepTimerMode.Off
+                                    shareFeedback = "本集已播完，睡眠定时已生效"
+                                }
+                            },
+                            onError = { message ->
+                                val fallback = fallbackUrl
+                                if (!usingFallback && fallback != null) {
+                                    usingFallback = true
+                                    playbackError = null
+                                    playbackNotice = "主播放源失败（$message），已自动回退到备用直链。"
+                                } else {
+                                    playbackError = message
+                                }
+                            },
+                        )
+                    }
                 }
                 else -> {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1288,6 +1321,50 @@ private fun PiliVideoDetailScreen(
                         )
                     }
                 }
+            }
+
+            if (playbackError != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(12.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "播放失败：${playbackError}",
+                        style = type.footnote,
+                        color = Color.White,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PyPrimaryButton(
+                            text = "重试",
+                            onClick = {
+                                playbackError = null
+                                retryNonce++
+                            },
+                        )
+                        PySecondaryButton(
+                            text = "网页播放",
+                            onClick = { onOpenInWebView(videoWebUrl, detail.title) },
+                        )
+                    }
+                }
+            } else if (playbackNotice != null) {
+                Text(
+                    text = playbackNotice!!,
+                    style = type.caption,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
             }
 
             if (showDanmaku && danmaku.isNotEmpty()) {

@@ -87,4 +87,14 @@ class PiliSettingsStoreTest {
         val restored = settings.withFilterRules(rules)
         assertEquals(listOf("x"), restored.filterKeywords)
     }
+
+    @Test
+    fun gestureAndDataSaverSwitchesDrivePlayerBehavior() {
+        // Gesture switch controls PlayerView tap-hide/auto-hide timeout.
+        assertEquals(5_000, PiliMedia3.controllerShowTimeoutMs(gesturesEnabled = true))
+        assertEquals(0, PiliMedia3.controllerShowTimeoutMs(gesturesEnabled = false))
+        // Data saver switch drives qn selection down to 480P even when default is 1080P.
+        assertEquals(32, PiliPlayUrl.effectiveQuality(defaultQn = 80, dataSaver = true))
+        assertEquals(80, PiliPlayUrl.effectiveQuality(defaultQn = 80, dataSaver = false))
+    }
 }

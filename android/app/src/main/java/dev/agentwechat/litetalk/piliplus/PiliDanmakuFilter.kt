@@ -44,6 +44,9 @@ internal data class PiliDanmakuFilterRules(
 }
 
 internal object PiliDanmakuFilter {
+    /** 直播弹幕在屏幕上的实际动画窗口（毫秒）：由弹幕速度（3–10 秒）决定，而非固定 6.5 秒。 */
+    fun animationWindowMs(danmakuSpeedSeconds: Float): Long =
+        (danmakuSpeedSeconds.coerceAtLeast(0.1f) * 1000f).toLong()
 
     /** 对结构化弹幕条目应用规则（新子系统 Canvas 覆盖层使用）。 */
     fun shouldShow(item: PiliDanmakuItem, rules: PiliDanmakuFilterRules): Boolean =

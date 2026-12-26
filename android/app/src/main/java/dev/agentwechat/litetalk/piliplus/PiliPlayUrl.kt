@@ -94,13 +94,20 @@ internal object PiliPlayUrl {
         )
     }
 
+    /** 省流偏好时把请求/选择清晰度压到 480P（qn=32）；否则保持用户默认清晰度。 */
+    fun effectiveQuality(defaultQn: Int, dataSaver: Boolean): Int {
+        if (!dataSaver) return defaultQn
+        val base = if (defaultQn > 0) defaultQn else 64
+        return base.coerceAtMost(32)
+    }
+
     /** 从解析结果中选出一个可播放的决策。 */
-    fun select(info: PiliPlayUrlInfo, preferDash: Boolean = true): PiliPlayDecision {
+    fun select(info: PiliPlayUrlInfo, preferDash: Boolean = true, dataSaver: Boolean = false): PiliPlayDecision {
         if (preferDash && info.dashVideo.isNotEmpty()) {
-            val video = selectVideoTrack(info.dashVideo)
+            val video = selectVideoTrack(info.dashVideo, preferLowBandwidth = dataSaver)
             val videoUrl = video?.url.orEmpty()
             if (videoUrl.isNotBlank()) {
-                val audioUrl = selectAudioTrack(info.dashAudio)?.url?.takeIf { it.isNotBlank() }
+                val audioUrl = selectAudioTrack(info.dashAudio, preferLowBandwidth = dataSaver)?.url?.takeIf { it.isNotBlank() }
                 return PiliPlayDecision.Dash(videoUrl = videoUrl, audioUrl = audioUrl)
             }
         }
@@ -111,16 +118,21 @@ internal object PiliPlayUrl {
         return PiliPlayDecision.None
     }
 
-    /** 视频轨选择：优先 AVC，其次带宽降序；供单测断言的纯函数。 */
-    fun selectVideoTrack(tracks: List<PiliDashTrack>): PiliDashTrack? {
+    /** 视频轨选择：优先 AVC，其次带宽降序；省流时在 AVC（或全部）中取最低带宽。 */
+    fun selectVideoTrack(tracks: List<PiliDashTrack>, preferLowBandwidth: Boolean = false): PiliDashTrack? {
         val avc = tracks.filter { it.codecId == PREFERRED_VIDEO_CODEC && it.url.isNotBlank() }
-        if (avc.isNotEmpty()) return avc.maxByOrNull { it.bandwidth }
-        return tracks.filter { it.url.isNotBlank() }.maxByOrNull { it.bandwidth }
+        if (avc.isNotEmpty()) {
+            return if (preferLowBandwidth) avc.minByOrNull { it.bandwidth } else avc.maxByOrNull { it.bandwidth }
+        }
+        val usable = tracks.filter { it.url.isNotBlank() }
+        return if (preferLowBandwidth) usable.minByOrNull { it.bandwidth } else usable.maxByOrNull { it.bandwidth }
     }
 
-    /** 音频轨选择：带宽降序。 */
-    fun selectAudioTrack(tracks: List<PiliDashTrack>): PiliDashTrack? =
-        tracks.filter { it.url.isNotBlank() }.maxByOrNull { it.bandwidth }
+    /** 音频轨选择：默认带宽降序；省流时取最低带宽。 */
+    fun selectAudioTrack(tracks: List<PiliDashTrack>, preferLowBandwidth: Boolean = false): PiliDashTrack? {
+        val usable = tracks.filter { it.url.isNotBlank() }
+        return if (preferLowBandwidth) usable.minByOrNull { it.bandwidth } else usable.maxByOrNull { it.bandwidth }
+    }
 
     private fun parseDashTracks(arr: org.json.JSONArray?): List<PiliDashTrack> {
         if (arr == null || arr.length() == 0) return emptyList()
@@ -189,5 +201,57 @@ internal object PiliPlayUrl {
             out.add(PiliQualityOption(q, PiliParsers.qualityFallbackLabel(q)))
         }
         return out
+    }
+}
+
+/** 选流 + 备用回退 URL（durl / 另行取回的 streamUrl）。 */
+internal data class PiliPlaybackSelection(
+    val spec: PiliMediaSourceSpec,
+    val fallbackUrl: String? = null,
+)
+
+/**
+ * 可达视频详情页的播放规划：把 playurl 解析结果映射成 Media3 建源 spec，
+ * 同时保留 durl / streamUrl 作为失败回退。纯逻辑，可在宿主单测直接断言：
+ * - DASH 直链只生成 `PiliMediaSourceSpec.DashTracks`（`ProgressiveMediaSource` 合并），
+ *   绝不生成 `DashManifest`/`DashMediaSource`；
+ * - DASH+durl 时主路 DASH、回退 durl；
+ * - durl-only 或 playurl 缺失时回退 `streamUrl` 渐进流。
+ */
+internal object PiliPlaybackPlanner {
+    fun select(
+        info: PiliPlayUrlInfo?,
+        streamUrl: String?,
+        headers: Map<String, String>,
+        dataSaver: Boolean = false,
+    ): PiliPlaybackSelection? {
+        fun streamFallback(): String? = streamUrl?.trim()?.takeIf { it.isNotBlank() }
+        if (info != null) {
+            when (val decision = PiliPlayUrl.select(info, preferDash = true, dataSaver = dataSaver)) {
+                is PiliPlayDecision.Dash -> {
+                    val durlFallback = info.durl.firstOrNull { it.resolved.isNotBlank() }?.resolved
+                    return PiliPlaybackSelection(
+                        spec = PiliMedia3Planner.dashSpec(decision.videoUrl, decision.audioUrl, headers),
+                        fallbackUrl = durlFallback ?: streamFallback(),
+                    )
+                }
+                is PiliPlayDecision.Progressive -> {
+                    val backupDurl = info.durl
+                        .firstOrNull { it.resolved.isNotBlank() && it.resolved != decision.url }
+                        ?.resolved
+                    return PiliPlaybackSelection(
+                        spec = PiliMedia3Planner.classifyHttpStream(decision.url, headers),
+                        fallbackUrl = backupDurl ?: streamFallback(),
+                    )
+                }
+                PiliPlayDecision.None -> Unit
+            }
+        }
+        return streamFallback()?.let { url ->
+            PiliPlaybackSelection(
+                spec = PiliMedia3Planner.classifyHttpStream(url, headers),
+                fallbackUrl = null,
+            )
+        }
     }
 }

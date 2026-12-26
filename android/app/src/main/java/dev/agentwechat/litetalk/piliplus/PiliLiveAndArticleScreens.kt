@@ -380,7 +380,7 @@ internal fun PiliLiveRoomScreen(
                 "Referer" to "https://live.bilibili.com/",
                 "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
             )
-            if (url.contains(".m3u8")) PiliMediaSourceSpec.Hls(url, headers) else PiliMediaSourceSpec.Progressive(url, headers)
+            PiliMedia3Planner.classifyHttpStream(url, headers)
         }
     }
 
@@ -508,13 +508,16 @@ internal fun PiliLiveRoomScreen(
                     }
                 }
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val windowMs = playerSettings.danmakuSpeed * 1000f
+                    val windowMs = PiliDanmakuFilter.animationWindowMs(playerSettings.danmakuSpeed).toFloat()
                     val laneCount = 5
                     val textPx = 32f * fontScale
                     fillPaint.textSize = textPx
                     strokePaint.textSize = textPx
                     val laneHeight = (size.height * 0.78f) / laneCount
-                    val active = messages.filter { nowMs - it.arrivedMs in 0..6500 && !PiliDanmakuFilter.keywordBlocked(it.text, playerSettings.filterRules) }.takeLast(30)
+                    val active = messages.filter {
+                        nowMs - it.arrivedMs in 0L..windowMs.toLong() &&
+                            !PiliDanmakuFilter.keywordBlocked(it.text, playerSettings.filterRules)
+                    }.takeLast(30)
                     active.forEach { msg ->
                         val progress = ((nowMs - msg.arrivedMs) / windowMs).coerceIn(0f, 1f)
                         val textWidth = fillPaint.measureText(msg.text)

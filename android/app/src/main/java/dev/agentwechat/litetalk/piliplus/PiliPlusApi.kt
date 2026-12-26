@@ -391,9 +391,9 @@ internal class PiliPlusApi(
         )
     }
 
-    suspend fun fetchPlayableMp4Url(bvid: String, cid: Long): String? = withContext(Dispatchers.IO) {
+    suspend fun fetchPlayableMp4Url(bvid: String, cid: Long, qnOverride: Int? = null): String? = withContext(Dispatchers.IO) {
         if (bvid.isBlank() || cid <= 0L) return@withContext null
-        val qn = readSettings().defaultQuality.toString()
+        val qn = (qnOverride?.takeIf { it > 0 } ?: readSettings().defaultQuality).toString()
         val signed = signWbiParams(
             mapOf(
                 "bvid" to bvid,
