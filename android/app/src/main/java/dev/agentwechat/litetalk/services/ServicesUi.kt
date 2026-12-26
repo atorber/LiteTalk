@@ -1,6 +1,5 @@
 package dev.agentwechat.litetalk.services
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,15 +38,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.mediacache.BoundedRemoteImageCache
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PySpinner
 import dev.agentwechat.litetalk.pyui.PySpinnerSize
 import dev.agentwechat.litetalk.pyui.PyTheme
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 
 /** Shared visual helpers for the services package. Only ui files import android.*. */
 internal fun servicesErrorMessage(raw: String?): String {
@@ -166,7 +162,9 @@ internal fun ServicesRemoteImage(
     LaunchedEffect(url) {
         bitmap = null
         val safe = RedPacketCoverRules.webUrl(url) ?: return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) { loadServiceBitmap(safe) }
+        val cached = BoundedRemoteImageCache.cached(safe, SERVICE_IMAGE_MAX_EDGE, upgradeHttp = true)
+        bitmap = (cached ?: BoundedRemoteImageCache.load(safe, SERVICE_IMAGE_MAX_EDGE, upgradeHttp = true))
+            ?.asImageBitmap()
     }
     val shape = if (corner > 0.dp) RoundedCornerShape(corner) else RoundedCornerShape(0.dp)
     Box(modifier = modifier.clip(shape).background(colors.separator.copy(alpha = 0.2f))) {
@@ -191,20 +189,4 @@ internal fun ServicesRemoteImage(
     }
 }
 
-private fun loadServiceBitmap(url: String): ImageBitmap? {
-    var connection: HttpURLConnection? = null
-    return try {
-        connection = URL(url).openConnection() as? HttpURLConnection ?: return null
-        connection.connectTimeout = 5_000
-        connection.readTimeout = 10_000
-        connection.instanceFollowRedirects = true
-        connection.requestMethod = "GET"
-        if (connection.responseCode !in 200..299) return null
-        connection.inputStream.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
-    } catch (_: Exception) {
-        null
-    } finally {
-        connection?.disconnect()
-    }
-}
-
+private const val SERVICE_IMAGE_MAX_EDGE = 720

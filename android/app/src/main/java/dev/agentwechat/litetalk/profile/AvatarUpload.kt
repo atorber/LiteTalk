@@ -12,10 +12,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import dev.agentwechat.litetalk.mediacache.BoundedRemoteImageCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.net.URL
 
 /** 头像编码结果：区分读取失败与编码失败，便于给出与 iOS 一致的提示。 */
 internal sealed class AvatarEncode {
@@ -70,15 +70,16 @@ internal fun rememberRemoteImage(url: String?): ImageBitmap? {
         value = if (url.isNullOrBlank()) {
             null
         } else {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    URL(url).openStream().use { BitmapFactory.decodeStream(it) }?.asImageBitmap()
-                }.getOrNull()
-            }
+            runCatching {
+                BoundedRemoteImageCache.load(url, REMOTE_AVATAR_MAX_EDGE, upgradeHttp = true)
+                    ?.asImageBitmap()
+            }.getOrNull()
         }
     }
     return state.value
 }
+
+private const val REMOTE_AVATAR_MAX_EDGE = 512
 
 /** 把远程头像画成圆形裁剪的图片；[bitmap] 为空时由调用方决定占位。 */
 @Composable

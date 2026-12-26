@@ -1,0 +1,135 @@
+package dev.agentwechat.litetalk.mediacache
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+
+class BoundedRemoteImagesTest {
+    @Test fun httpsUrl_acceptsOnlyHttpsWithHostUnlessUpgradeRequested() {
+        assertEquals("https://cdn.example/a.jpg", BoundedRemoteImages.httpsUrl(" https://cdn.example/a.jpg "))
+        assertNull(BoundedRemoteImages.httpsUrl(null))
+        assertNull(BoundedRemoteImages.httpsUrl(""))
+        assertNull(BoundedRemoteImages.httpsUrl("http://cdn.example/a.jpg"))
+        assertNull(BoundedRemoteImages.httpsUrl("https:///no-host"))
+        assertNull(BoundedRemoteImages.httpsUrl("file:///etc/passwd"))
+        assertNull(BoundedRemoteImages.httpsUrl("https://cdn.example/a b.jpg"))
+        assertNull(BoundedRemoteImages.httpsUrl("https://cdn.example/\u0000x"))
+        assertEquals(
+            "https://cdn.example/a.jpg",
+            BoundedRemoteImages.httpsUrl("http://cdn.example/a.jpg", upgradeHttp = true),
+        )
+        assertNull(BoundedRemoteImages.httpsUrl("ftp://cdn.example/a.jpg", upgradeHttp = true))
+    }
+
+    @Test fun sampleSizeFor_capsLongestEdgeWithPowerOfTwo() {
+        assertEquals(1, BoundedRemoteImages.sampleSizeFor(800, 600, 1024))
+        assertEquals(2, BoundedRemoteImages.sampleSizeFor(800, 600, 480))
+        assertEquals(8, BoundedRemoteImages.sampleSizeFor(1000, 1000, 240))
+        assertEquals(16, BoundedRemoteImages.sampleSizeFor(2400, 1080, 240))
+        assertEquals(16, BoundedRemoteImages.sampleSizeFor(4000, 100, 480))
+        assertEquals(1, BoundedRemoteImages.sampleSizeFor(0, 100, 240))
+        assertEquals(1, BoundedRemoteImages.sampleSizeFor(100, -1, 240))
+        assertEquals(1, BoundedRemoteImages.sampleSizeFor(100, 100, 0))
+        var sample = BoundedRemoteImages.sampleSizeFor(2400, 1080, 240)
+        assertTrue(sample and (sample - 1) == 0)
+        assertTrue(maxOf(2400, 1080) / sample <= 240)
+        sample = 1
+        while (maxOf(2400, 1080) / sample > 240) sample *= 2
+        assertEquals(sample, BoundedRemoteImages.sampleSizeFor(2400, 1080, 240))
+    }
+
+    @Test fun readBounded_enforcesByteCapAndRejectsEmpty() {
+        val data = ByteArray(10) { it.toByte() }
+        assertEquals(10, BoundedRemoteImages.readBounded(ByteArrayInputStream(data), 10)!!.size)
+        assertNull(BoundedRemoteImages.readBounded(ByteArrayInputStream(data), 9))
+        assertNull(BoundedRemoteImages.readBounded(ByteArrayInputStream(ByteArray(0)), 10))
+        assertNull(BoundedRemoteImages.readBounded(ByteArrayInputStream(data), 0))
+        assertNull(BoundedRemoteImages.readBounded(ByteArrayInputStream(data), -1))
+        val chunked = BoundedRemoteImages.readBounded(ByteArrayInputStream(data), 10, bufferSize = 3)
+        assertEquals(10, chunked!!.size)
+        val exact = BoundedRemoteImages.readBounded(ByteArrayInputStream(data), 5, bufferSize = 5)
+        assertNull(exact)
+    }
+
+    @Test fun readBounded_stopsReadingAfterCrossingCap() {
+        var observed = 0
+        val stream = object : InputStream() {
+            private var remaining = 1_000_000
+            override fun read(): Int {
+                observed++
+                if (remaining-- <= 0) return -1
+                return 1
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = minOf(len, remaining, 32)
+                if (n <= 0) return -1
+                observed += 1
+                remaining -= n
+                return n
+            }
+        }
+        assertNull(BoundedRemoteImages.readBounded(stream, 20, bufferSize = 8))
+        assertTrue("read should stop soon after crossing the cap, observed=$observed", observed <= 5)
+    }
+
+    @Test fun byteLru_evictsLeastRecentlyUsedAndHonoursEntryLimit() {
+        val cache = BoundedByteLruCache<String, String>(maxBytes = 100, maxEntries = 3) { it.length }
+        assertTrue(cache.put("a", "a".repeat(40)))
+        assertTrue(cache.put("b", "b".repeat(40)))
+        assertTrue(cache.put("c", "c".repeat(30)))
+        assertEquals(listOf("b", "c"), cache.keysSnapshot())
+        assertEquals(70, cache.sizeBytes())
+        assertNotNull(cache.get("b"))
+        assertTrue(cache.put("d", "d".repeat(40)))
+        assertEquals(listOf("b", "d"), cache.keysSnapshot())
+        assertEquals(80, cache.sizeBytes())
+    }
+
+    @Test fun byteLru_rejectsOversizeKeepsExistingAndSupportsRemoveTrimClear() {
+        val cache = BoundedByteLruCache<String, String>(maxBytes = 100, maxEntries = 10) { it.length }
+        assertTrue(cache.put("a", "a".repeat(60)))
+        assertFalse(cache.put("big", "x".repeat(101)))
+        assertNull(cache.get("big"))
+        assertEquals(60, cache.sizeBytes())
+        assertTrue(cache.put("a", "a".repeat(20)))
+        assertEquals(20, cache.sizeBytes())
+        assertEquals(listOf("a"), cache.keysSnapshot())
+
+        assertTrue(cache.put("b", "b".repeat(30)))
+        assertTrue(cache.put("c", "c".repeat(40)))
+        assertEquals(3, cache.size())
+        assertEquals(90, cache.sizeBytes())
+        assertEquals(1, cache.trimToBytes(70))
+        assertEquals(70, cache.sizeBytes())
+        assertEquals(listOf("b", "c"), cache.keysSnapshot())
+        assertNotNull(cache.remove("b"))
+        assertEquals(40, cache.sizeBytes())
+        cache.clear()
+        assertEquals(0, cache.sizeBytes())
+        assertEquals(0, cache.size())
+        assertEquals(0, cache.trimToBytes(-1))
+    }
+
+    @Test fun byteLru_enforcesMaxEntriesAndValidatesConstructor() {
+        val cache = BoundedByteLruCache<String, ByteArray>(maxBytes = 1000, maxEntries = 2) { it.size }
+        cache.put("a", ByteArray(10))
+        cache.put("b", ByteArray(10))
+        cache.put("c", ByteArray(10))
+        assertEquals(listOf("b", "c"), cache.keysSnapshot())
+        assertEquals(20, cache.sizeBytes())
+
+        assertThrows(IllegalArgumentException::class.java) {
+            BoundedByteLruCache<String, String>(-1, 1) { 1 }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            BoundedByteLruCache<String, String>(10, 0) { 1 }
+        }
+    }
+}

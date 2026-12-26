@@ -1,0 +1,116 @@
+package dev.agentwechat.litetalk.mediacache
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Build 144 Android equivalent of iOS `BoundedRemoteImageFetcher` +
+ * `MusicArtworkCache`: stream bytes with a hard cap, reject oversized
+ * Content-Length before reading, decode with `inJustDecodeBounds` + `inSampleSize`,
+ * and retain decoded bitmaps in a pixel-byte LRU shared across remote cover and
+ * thumbnail hotspots.
+ */
+internal object BoundedRemoteImageCache {
+    const val DEFAULT_MAX_MEMORY_BYTES = 24 * 1024 * 1024
+    const val DEFAULT_MAX_ENTRIES = 128
+    const val DEFAULT_MAX_IMAGE_BYTES = BoundedRemoteImages.DEFAULT_MAX_BYTES
+    const val DEFAULT_USER_AGENT = "LiteTalk-Android"
+
+    private val cache = BoundedByteLruCache<String, Bitmap>(
+        maxBytes = DEFAULT_MAX_MEMORY_BYTES,
+        maxEntries = DEFAULT_MAX_ENTRIES,
+        sizeOf = { bitmap -> bitmap.allocationByteCount.coerceAtLeast(1) },
+    )
+
+    private fun cacheKey(url: String, maxEdge: Int): String =
+        "${url}\u0000${maxEdge.coerceAtLeast(1)}"
+
+    fun cached(url: String?, maxEdge: Int, upgradeHttp: Boolean = false): Bitmap? {
+        val safe = BoundedRemoteImages.httpsUrl(url, upgradeHttp) ?: return null
+        return cache.get(cacheKey(safe, maxEdge))
+    }
+
+    suspend fun load(
+        url: String?,
+        maxEdge: Int,
+        maxBytes: Int = DEFAULT_MAX_IMAGE_BYTES,
+        upgradeHttp: Boolean = false,
+        userAgent: String = DEFAULT_USER_AGENT,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        loadBlocking(url, maxEdge, maxBytes, upgradeHttp, userAgent)
+    }
+
+    /** Blocking variant for callers that already run on a background dispatcher. */
+    fun loadBlocking(
+        url: String?,
+        maxEdge: Int,
+        maxBytes: Int = DEFAULT_MAX_IMAGE_BYTES,
+        upgradeHttp: Boolean = false,
+        userAgent: String = DEFAULT_USER_AGENT,
+    ): Bitmap? {
+        val safe = BoundedRemoteImages.httpsUrl(url, upgradeHttp) ?: return null
+        if (maxBytes <= 0 || maxEdge <= 0) return null
+        val key = cacheKey(safe, maxEdge)
+        cache.get(key)?.let { return it }
+        val bytes = fetchBounded(safe, maxBytes, userAgent) ?: return null
+        val bitmap = decodeDownsampled(bytes, maxEdge) ?: return null
+        cache.put(key, bitmap)
+        return bitmap
+    }
+
+    /** Fetch bytes with a bounded stream; redirects still end at an https URL. */
+    fun fetchBounded(
+        url: String,
+        maxBytes: Int,
+        userAgent: String = DEFAULT_USER_AGENT,
+        connectTimeoutMs: Int = BoundedRemoteImages.CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = BoundedRemoteImages.READ_TIMEOUT_MS,
+    ): ByteArray? {
+        if (maxBytes <= 0) return null
+        val connection = try {
+            URL(url).openConnection() as? HttpURLConnection
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        return try {
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            connection.instanceFollowRedirects = true
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("Accept", "image/*")
+            connection.setRequestProperty("User-Agent", userAgent)
+            if (connection.responseCode !in 200..299) {
+                null
+            } else if (connection.contentLengthLong > maxBytes) {
+                null
+            } else {
+                connection.inputStream.use { stream ->
+                    BoundedRemoteImages.readBounded(stream, maxBytes)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Decode with bounds-only preflight and a power-of-two sample target. */
+    fun decodeDownsampled(bytes: ByteArray, maxEdge: Int): Bitmap? {
+        if (bytes.isEmpty() || maxEdge <= 0) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val sample = BoundedRemoteImages.sampleSizeFor(bounds.outWidth, bounds.outHeight, maxEdge)
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) }.getOrNull()
+    }
+
+    fun clear() = cache.clear()
+
+    fun trimToBytes(limit: Int): Int = cache.trimToBytes(limit)
+}
