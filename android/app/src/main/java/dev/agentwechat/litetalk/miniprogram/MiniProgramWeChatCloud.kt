@@ -32,6 +32,11 @@ internal class MiniProgramWeChatCloud(
                 "cloud.database.update", "cloudDbUpdate" -> opDbUpdate(params, topEnv)
                 "cloud.database.remove", "cloudDbRemove" -> opDbRemove(params, topEnv)
                 "cloud.database.count", "cloudDbCount" -> opDbCount(params, topEnv)
+                "watch", "cloud.database.watch", "cloudDbWatch", "database.watch", "collection.watch" ->
+                    MiniProgramUnsupportedCapabilities.buildErrorPayload(
+                        method = method,
+                        capability = MiniProgramUnsupportedCapability.CLOUD_DB_WATCH,
+                    )
                 "cloud.getTempFileURL", "cloudGetTempFileURL" -> opGetTempFileUrl(params, topEnv)
                 "cloud.deleteFile", "cloudDeleteFile" -> opDeleteFile(params, topEnv)
                 else -> JSONObject().put("error", "$method:fail unsupported cloud operation")

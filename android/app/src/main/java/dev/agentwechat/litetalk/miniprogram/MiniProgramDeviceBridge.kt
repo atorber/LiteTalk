@@ -29,6 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android BLE Central bridge (`wx.openBluetoothAdapter`, `startBluetoothDevicesDiscovery`,
@@ -42,11 +43,17 @@ internal class MiniProgramBleBridge(
     private val appContext = context.applicationContext
     private val discovered = ConcurrentHashMap<String, JSONObject>()
     private val gattConnections = ConcurrentHashMap<String, BluetoothGatt>()
+    private val disposed = AtomicBoolean(false)
     @Volatile
     private var adapterOpen = false
     @Volatile
     private var discovering = false
     private var scanCallback: ScanCallback? = null
+
+    private fun safeEmitJsEvent(eventName: String, payload: JSONObject) {
+        if (disposed.get()) return
+        emitJsEvent(eventName, payload)
+    }
 
     private fun bluetoothAdapter() =
         (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -149,7 +156,7 @@ internal class MiniProgramBleBridge(
                     put("RSSI", result.rssi)
                 }
                 discovered[addr] = entry
-                emitJsEvent(
+                safeEmitJsEvent(
                     "onBluetoothDeviceFound",
                     JSONObject().put("devices", JSONArray().put(entry)),
                 )
@@ -204,7 +211,7 @@ internal class MiniProgramBleBridge(
                         gattConnections.remove(deviceId)
                         runCatching { g.close() }
                     }
-                    emitJsEvent(
+                    safeEmitJsEvent(
                         "onBLEConnectionStateChange",
                         JSONObject().put("deviceId", deviceId).put("connected", connected),
                     )
@@ -354,7 +361,7 @@ internal class MiniProgramBleBridge(
     }
 
     private fun emitCharacteristicValue(deviceId: String, ch: BluetoothGattCharacteristic, value: ByteArray) {
-        emitJsEvent(
+        safeEmitJsEvent(
             "onBLECharacteristicValueChange",
             JSONObject()
                 .put("deviceId", deviceId)
@@ -375,6 +382,7 @@ internal class MiniProgramBleBridge(
     }
 
     fun teardown() {
+        disposed.set(true)
         closeAdapter()
     }
 }
@@ -487,5 +495,20 @@ internal object MiniProgramDeviceApis {
         return JSONObject()
             .put("value", current.toDouble())
             .put("errMsg", "getScreenBrightness:ok")
+    }
+
+    /** 退出小程序时恢复屏幕常亮与亮度覆写，避免泄露到宿主页面。 */
+    fun resetWindowEffects(context: Context) {
+        val activity = context as? Activity ?: return
+        activity.runOnUiThread {
+            runCatching {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val lp = activity.window.attributes
+                if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    activity.window.attributes = lp
+                }
+            }
+        }
     }
 }

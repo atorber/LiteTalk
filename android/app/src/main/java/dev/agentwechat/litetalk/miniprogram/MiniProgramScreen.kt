@@ -1,22 +1,24 @@
 package dev.agentwechat.litetalk.miniprogram
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.ui.graphics.Color
-import org.json.JSONArray
-import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,7 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -52,9 +53,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
@@ -69,18 +72,25 @@ import dev.agentwechat.litetalk.pyui.PySearchField
 import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PyTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * MiniProgram directory screen: recently used (`miniprogram_usage_list`),
  * online search (`miniprogram_search`), manual AppID / gh_id launcher
- * (`miniprogram_attr_lookup`), and built-in runtime demos.
+ * (`miniprogram_attr_lookup`), and built-in offline mini-programs.
  */
 @Composable
 internal fun MiniProgramDirectoryScreen(
@@ -319,7 +329,7 @@ internal fun MiniProgramDirectoryScreen(
                         PyEmptyState(
                             icon = PyIcons.miniProgram,
                             title = "暂无最近使用记录",
-                            description = "可点击上方搜索、直接输入 AppID，或运行下方内置示例小程序。",
+                            description = "可点击上方搜索、直接输入 AppID，或离线运行下方内置小程序。",
                         )
                     }
                 } else if (recentItems.isNotEmpty()) {
@@ -344,7 +354,7 @@ internal fun MiniProgramDirectoryScreen(
             }
 
             item {
-                PySectionHeader("内置示例小程序")
+                PySectionHeader("内置小程序（离线可用）")
                 PyGroupedCard {
                     MiniProgramRuntime.builtInDemos.forEachIndexed { idx, demo ->
                         if (idx > 0) PyRowDivider()
@@ -355,6 +365,7 @@ internal fun MiniProgramDirectoryScreen(
                                     username = demo.username,
                                     title = demo.nickname,
                                     description = demo.description,
+                                    webUrl = demo.fallbackWebUrl,
                                     scene = 1001,
                                     isBuiltInDemo = true,
                                 ),
@@ -439,10 +450,15 @@ private fun MiniProgramItemRow(
 }
 
 /**
- * Full-screen MiniProgram WebView runtime host backed by Rust's `wechat-ext-miniprogram`:
- * - Launches via `miniprogram_launch` with progress polling (`miniprogram_launch_progress`).
- * - Intercepts `https://miniprogram.local/...` via `shouldInterceptRequest` -> `miniprogram_asset`.
- * - Bridges `window.__xmInvokeBridge(method, params)` -> `miniprogram_bridge` (via `callForwarded`).
+ * Full-screen MiniProgram single-WebView host:
+ * - Built-in offline mini-programs (Silent Earth / HowToLiveBetter) load directly from
+ *   APK `assets/miniprogram/<subdir>/` via safe `shouldInterceptRequest` virtual HTTPS origin
+ *   (`https://appassets.androidplatform.net/miniprogram/...`) with strict path-traversal rejection.
+ * - `fallbackWebUrl` is strictly an explicit user-triggered fallback/external action.
+ * - Remote / Rust runtime mini-programs launch via `miniprogram_launch` + `miniprogram_asset`.
+ * - Native UI overlays (ActionSheet, Modal, Toast/Loading, Picker), capsule top bar with
+ *   dynamic color & status-bar contrast sync, explicit capability degradation notices, and
+ *   thorough teardown / leak cleanup on exit.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -456,46 +472,124 @@ internal fun MiniProgramHostScreen(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val view = LocalView.current
     val colors = PyTheme.colors
     val type = PyTheme.type
+
+    // Dedicated session coroutine scope cancelled deterministically on dispose.
+    val sessionScope = remember(params) { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    val disposed = remember(params) { AtomicBoolean(false) }
+    val sessionTempId = remember(params) { UUID.randomUUID().toString().replace("-", "").take(12) }
+
+    val matchedBuiltIn = remember(params) {
+        MiniProgramBuiltIns.appForLaunch(
+            appId = params.appId,
+            username = params.username,
+            isBuiltInDemo = params.isBuiltInDemo,
+        )
+    }
+    val initialNavStyle = remember(matchedBuiltIn) {
+        MiniProgramHostUiRules.resolveNavigationBarStyle(
+            backgroundHex = matchedBuiltIn?.navigationBackgroundHex,
+            frontColorHex = if (matchedBuiltIn?.navigationTextLight == true) "#ffffff" else null,
+            fallbackLightForeground = false,
+        )
+    }
 
     var session by remember(params) { mutableStateOf<MiniProgramLaunchedSession?>(null) }
     var launchStage by remember(params) { mutableStateOf("正在准备小程序运行环境…") }
     var launchProgress by remember(params) { mutableFloatStateOf(0.15f) }
     var errorMessage by remember(params) { mutableStateOf<String?>(null) }
+    var explicitFallbackUrl by remember(params) {
+        mutableStateOf(matchedBuiltIn?.fallbackWebUrl ?: params.webUrl?.takeIf { it.isNotBlank() })
+    }
     var relaunchNonce by remember(params) { mutableStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webCanGoBack by remember(params) { mutableStateOf(false) }
     var dynamicTitle by remember(params) { mutableStateOf<String?>(null) }
+    var navStyle by remember(params) { mutableStateOf(initialNavStyle) }
+    var navLoading by remember(params) { mutableStateOf(false) }
     var pageStack by remember(params) { mutableStateOf<List<String>>(emptyList()) }
-    var toastText by remember(params) { mutableStateOf<String?>(null) }
+
+    // Mutually exclusive HUD & native dialog overlays
+    var hudState by remember(params) { mutableStateOf<MiniProgramHudState?>(null) }
+    var hudTimerJob by remember(params) { mutableStateOf<Job?>(null) }
+    var showMoreMenu by remember(params) { mutableStateOf(false) }
+    var unsupportedBanner by remember(params) { mutableStateOf<MiniProgramUnsupportedCapability?>(null) }
     var phoneAuthPrompt by remember(params) { mutableStateOf<PendingPhoneAuthPrompt?>(null) }
     var phoneAuthSubmitting by remember(params) { mutableStateOf(false) }
     var modalPrompt by remember(params) { mutableStateOf<PendingModalPrompt?>(null) }
-    var pendingMediaCallbackId by remember(params) { mutableStateOf<String?>(null) }
+    var actionSheetPrompt by remember(params) { mutableStateOf<PendingActionSheetPrompt?>(null) }
+    var pickerPrompt by remember(params) { mutableStateOf<PendingPickerPrompt?>(null) }
+    var pendingMediaCallback by remember(params) { mutableStateOf<MiniProgramOneShotCallback?>(null) }
 
     fun resolveJsCallback(callbackId: String, payload: JSONObject) {
+        if (disposed.get()) return
+        val wv = webViewRef ?: return
         val quotedPayload = JSONObject.quote(payload.toString())
         val quotedId = JSONObject.quote(callbackId)
-        webViewRef?.post {
-            webViewRef?.evaluateJavascript(
-                "window.__xmBridgeResolve && window.__xmBridgeResolve($quotedId, $quotedPayload);",
-                null,
-            )
+        wv.post {
+            if (!disposed.get()) {
+                wv.evaluateJavascript(
+                    "window.__xmBridgeResolve && window.__xmBridgeResolve($quotedId, $quotedPayload);",
+                    null,
+                )
+            }
+        }
+    }
+
+    fun showToastHud(title: String, icon: String = "success", durationMs: Long = 1500L, mask: Boolean = false) {
+        if (disposed.get()) return
+        hudTimerJob?.cancel()
+        hudState = MiniProgramHudState.Toast(title = title, icon = icon, mask = mask)
+        val clamped = MiniProgramHostUiRules.normalizeToastDurationMs(durationMs)
+        hudTimerJob = sessionScope.launch {
+            delay(clamped)
+            if (hudState is MiniProgramHudState.Toast) {
+                hudState = null
+            }
+        }
+    }
+
+    fun showLoadingHud(title: String, mask: Boolean = true) {
+        if (disposed.get()) return
+        hudTimerJob?.cancel()
+        hudTimerJob = null
+        hudState = MiniProgramHudState.Loading(title = title, mask = mask)
+    }
+
+    fun hideHud() {
+        hudTimerJob?.cancel()
+        hudTimerJob = null
+        hudState = null
+    }
+
+    // Status-bar icon contrast synchronization (restored cleanly on exit).
+    DisposableEffect(context, view, navStyle) {
+        val window = (context as? Activity)?.window
+        val controller = if (window != null) WindowCompat.getInsetsController(window, view) else null
+        val previousLightStatusBars = controller?.isAppearanceLightStatusBars
+        if (controller != null && navStyle.backgroundArgb != null) {
+            controller.isAppearanceLightStatusBars = !navStyle.lightForeground
+        }
+        onDispose {
+            if (controller != null && previousLightStatusBars != null) {
+                controller.isAppearanceLightStatusBars = previousLightStatusBars
+            }
         }
     }
 
     val mediaPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
-        val cbId = pendingMediaCallbackId ?: return@rememberLauncherForActivityResult
-        pendingMediaCallbackId = null
-        scope.launch(Dispatchers.IO) {
+        val cb = pendingMediaCallback ?: return@rememberLauncherForActivityResult
+        pendingMediaCallback = null
+        sessionScope.launch(Dispatchers.IO) {
             if (uris.isEmpty()) {
-                resolveJsCallback(cbId, JSONObject().put("error", "chooseMedia:fail cancel"))
+                cb.complete(JSONObject().put("error", "chooseMedia:fail cancel"))
                 return@launch
             }
-            val mediaDir = File(context.cacheDir, "mp_media").apply { mkdirs() }
+            val mediaDir = File(context.cacheDir, "mp_media/$sessionTempId").apply { mkdirs() }
             val paths = JSONArray()
             val filesArr = JSONArray()
             uris.take(9).forEachIndexed { idx, uri ->
@@ -522,8 +616,7 @@ internal fun MiniProgramHostScreen(
                     )
                 }
             }
-            resolveJsCallback(
-                cbId,
+            cb.complete(
                 JSONObject()
                     .put("tempFilePaths", paths)
                     .put("tempFiles", filesArr)
@@ -535,13 +628,17 @@ internal fun MiniProgramHostScreen(
 
     val bleBridge = remember(context, params) {
         MiniProgramBleBridge(context) { eventName, payload ->
+            if (disposed.get()) return@MiniProgramBleBridge
+            val wv = webViewRef ?: return@MiniProgramBleBridge
             val qName = JSONObject.quote(eventName)
             val qPayload = JSONObject.quote(payload.toString())
-            webViewRef?.post {
-                webViewRef?.evaluateJavascript(
-                    "window.__xmDispatchEvent && window.__xmDispatchEvent($qName, $qPayload);",
-                    null,
-                )
+            wv.post {
+                if (!disposed.get()) {
+                    wv.evaluateJavascript(
+                        "window.__xmDispatchEvent && window.__xmDispatchEvent($qName, $qPayload);",
+                        null,
+                    )
+                }
             }
         }
     }
@@ -557,19 +654,117 @@ internal fun MiniProgramHostScreen(
     }
 
     val cacheDir = remember(context) { MiniProgramRuntime.cacheDirPath(context) }
-    val mpStoragePrefs = remember(context, params.appId) {
+    val mpStoragePrefs = remember(context, params.appId, params.username) {
         context.applicationContext.getSharedPreferences(
             "mp_storage_${params.appId.ifBlank { params.username ?: "default" }.hashCode()}",
             Context.MODE_PRIVATE,
         )
     }
 
+    fun handleBackAction() {
+        val wv = webViewRef
+        when {
+            pageStack.size > 1 -> {
+                val popped = pageStack.dropLast(1)
+                pageStack = popped
+                val target = popped.last()
+                val quoted = JSONObject.quote(target)
+                wv?.evaluateJavascript(
+                    "window.__xmOnRouteChange && window.__xmOnRouteChange($quoted, ${popped.size});",
+                    null,
+                )
+                if (wv != null && wv.canGoBack()) {
+                    wv.goBack()
+                    webCanGoBack = wv.canGoBack()
+                }
+            }
+            wv != null && wv.canGoBack() -> {
+                wv.goBack()
+                webCanGoBack = wv.canGoBack()
+            }
+            else -> onClose()
+        }
+    }
+
+    BackHandler(enabled = true) {
+        when {
+            showMoreMenu -> showMoreMenu = false
+            actionSheetPrompt != null -> {
+                val p = actionSheetPrompt
+                actionSheetPrompt = null
+                p?.callback?.complete(JSONObject().put("error", "showActionSheet:fail cancel"))
+            }
+            pickerPrompt != null -> {
+                val p = pickerPrompt
+                pickerPrompt = null
+                p?.callback?.complete(JSONObject().put("error", "showPicker:fail cancel"))
+            }
+            modalPrompt != null -> {
+                val p = modalPrompt
+                modalPrompt = null
+                p?.callback?.complete(
+                    JSONObject().put("confirm", false).put("cancel", true).put("errMsg", "showModal:ok"),
+                )
+            }
+            else -> handleBackAction()
+        }
+    }
+
+    // Launch flow: check offline local bundle policy FIRST; never silently hit remote fallbackWebUrl.
     LaunchedEffect(params, relaunchNonce) {
         session = null
         errorMessage = null
-        launchStage = "正在获取小程序包与运行配置…"
-        launchProgress = 0.2f
+        unsupportedBanner = null
+        navStyle = initialNavStyle
+        navLoading = false
+        webCanGoBack = false
+        launchStage = "正在检查本地离线资源…"
+        launchProgress = 0.25f
 
+        val strategy = MiniProgramBuiltInLaunchPolicy.resolve(
+            appId = params.appId,
+            username = params.username,
+            isBuiltInDemo = params.isBuiltInDemo,
+            fallbackWebUrl = params.webUrl,
+            assetExists = { assetPath ->
+                runCatching { context.assets.open(assetPath).use { true } }.getOrDefault(false)
+            },
+        )
+
+        when (strategy) {
+            is MiniProgramLaunchStrategy.LocalOfflineBundle -> {
+                explicitFallbackUrl = strategy.explicitFallbackWebUrl
+                launchProgress = 1f
+                val resolvedTitle = params.title?.takeIf { it.isNotBlank() } ?: when (strategy.app.appId) {
+                    MiniProgramBuiltIns.silentEarth.appId -> "寂静地球 · Silent Earth"
+                    MiniProgramBuiltIns.howToLiveBetter.appId -> "更好生活指南"
+                    else -> strategy.app.appId
+                }
+                session = MiniProgramLaunchedSession(
+                    sessionId = strategy.app.sessionId,
+                    appId = strategy.app.appId,
+                    title = resolvedTitle,
+                    entryPath = "/${MiniProgramLocalAssetRouter.ENTRY_FILE}",
+                    version = 1,
+                    localBundleSubdirectory = strategy.subdirectory,
+                    localEntryUrl = strategy.entryUrl,
+                    explicitFallbackWebUrl = strategy.explicitFallbackWebUrl,
+                )
+                dynamicTitle = resolvedTitle
+                pageStack = listOf(strategy.entryUrl)
+                return@LaunchedEffect
+            }
+            is MiniProgramLaunchStrategy.MissingLocalBundle -> {
+                explicitFallbackUrl = strategy.explicitFallbackWebUrl
+                errorMessage = strategy.userMessage
+                return@LaunchedEffect
+            }
+            is MiniProgramLaunchStrategy.RuntimeLaunch -> {
+                explicitFallbackUrl = strategy.explicitFallbackWebUrl
+            }
+        }
+
+        launchStage = "正在获取小程序包与运行配置…"
         val launchId = "mp_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val progressPoller = launch {
             while (session == null && errorMessage == null) {
@@ -617,447 +812,664 @@ internal fun MiniProgramHostScreen(
             return@LaunchedEffect
         }
         launchProgress = 1f
-        session = launched
+        session = launched.copy(explicitFallbackWebUrl = explicitFallbackUrl)
         dynamicTitle = launched.title
         pageStack = listOf(params.pagePath?.takeIf { it.isNotBlank() } ?: launched.entryPath)
     }
 
-    LaunchedEffect(toastText) {
-        if (toastText != null) {
-            delay(2000)
-            toastText = null
-        }
-    }
-
-    DisposableEffect(Unit) {
+    // Thorough teardown & leak cleanup on exit/dispose.
+    DisposableEffect(params) {
         onDispose {
+            disposed.set(true)
+            hudTimerJob?.cancel()
+            hudTimerJob = null
+            hudState = null
+
+            // Cancel any pending one-shot callbacks so nothing hangs or leaks.
+            modalPrompt?.callback?.complete(JSONObject().put("error", "showModal:fail host closed"))
+            modalPrompt = null
+            actionSheetPrompt?.callback?.complete(JSONObject().put("error", "showActionSheet:fail host closed"))
+            actionSheetPrompt = null
+            pickerPrompt?.callback?.complete(JSONObject().put("error", "showPicker:fail host closed"))
+            pickerPrompt = null
+            pendingMediaCallback?.complete(JSONObject().put("error", "chooseMedia:fail host closed"))
+            pendingMediaCallback = null
+            phoneAuthPrompt?.callback?.complete(JSONObject().put("error", "getPhoneNumber:fail host closed"))
+            phoneAuthPrompt = null
+
+            sessionScope.cancel()
             bleBridge.teardown()
-            webViewRef?.destroy()
+            MiniProgramDeviceApis.resetWindowEffects(context)
+
+            val wv = webViewRef
             webViewRef = null
+            if (wv != null) {
+                teardownWebViewSafely(wv)
+            }
+
+            // Clean up session-scoped temp media cache files without blocking the main thread.
+            val tempDir = File(context.cacheDir, "mp_media/$sessionTempId")
+            if (tempDir.exists()) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { tempDir.deleteRecursively() }
+                }
+            }
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.cardBackground)
-            .statusBarsPadding(),
+            .background(colors.cardBackground),
     ) {
-        PyInlineTopBar(
-            title = dynamicTitle ?: session?.title ?: params.title ?: params.appId,
-            subtitle = session?.let {
+        Column(modifier = Modifier.fillMaxSize()) {
+            val activeTitle = dynamicTitle ?: session?.title ?: params.title ?: params.appId
+            val activeSubtitle = session?.let { s ->
+                val badge = if (s.localBundleSubdirectory != null) "离线版" else "v${s.version}"
                 val depthInfo = if (pageStack.size > 1) " · 第${pageStack.size}页" else ""
-                "v${it.version} · ${it.appId}$depthInfo"
-            },
-            onBack = {
-                val wv = webViewRef
-                if (pageStack.size > 1) {
-                    val popped = pageStack.dropLast(1)
-                    pageStack = popped
-                    val target = popped.last()
-                    val quoted = JSONObject.quote(target)
-                    wv?.evaluateJavascript("window.__xmOnRouteChange && window.__xmOnRouteChange($quoted, ${popped.size});", null)
-                    if (wv != null && wv.canGoBack()) wv.goBack()
-                } else if (wv != null && wv.canGoBack()) {
-                    wv.goBack()
-                } else {
-                    onClose()
-                }
-            },
-            actions = {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(colors.groupedBackground)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = PyIcons.refresh,
-                        contentDescription = "重新进入",
-                        tint = colors.primaryText,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clickable { relaunchNonce++ },
-                    )
-                    Icon(
-                        imageVector = PyIcons.close,
-                        contentDescription = "关闭小程序",
-                        tint = colors.primaryText,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clickable(onClick = onClose),
-                    )
-                }
-            },
-        )
-        PyRowDivider()
+                "$badge$depthInfo"
+            }
 
-        when {
-            errorMessage != null -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    PyEmptyState(
-                        icon = PyIcons.warning,
-                        title = "无法打开小程序",
-                        description = errorMessage,
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        PyPrimaryButton(text = "重试", onClick = { relaunchNonce++ })
-                        val webFallback = params.webUrl
-                        if (!webFallback.isNullOrBlank() && onOpenFallbackWebUrl != null) {
-                            PySecondaryButton(
-                                text = "网页版打开",
-                                onClick = {
-                                    onClose()
-                                    onOpenFallbackWebUrl(webFallback, params.title ?: params.appId)
-                                },
-                            )
+            MiniProgramHostTopBar(
+                title = activeTitle,
+                subtitle = activeSubtitle,
+                showBack = true,
+                navLoading = navLoading,
+                style = navStyle,
+                onBack = ::handleBackAction,
+                onMore = { showMoreMenu = true },
+                onClose = onClose,
+            )
+
+            unsupportedBanner?.let { cap ->
+                MiniProgramCapabilityDegradationBanner(
+                    capability = cap,
+                    onDismiss = { unsupportedBanner = null },
+                )
+            }
+
+            when {
+                errorMessage != null -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PyEmptyState(
+                            icon = PyIcons.warning,
+                            title = "无法打开小程序",
+                            description = errorMessage,
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            PyPrimaryButton(text = "重试", onClick = { relaunchNonce++ })
+                            val webFallback = explicitFallbackUrl
+                            if (!webFallback.isNullOrBlank() && onOpenFallbackWebUrl != null) {
+                                PySecondaryButton(
+                                    text = "网页版打开",
+                                    onClick = {
+                                        onClose()
+                                        onOpenFallbackWebUrl(webFallback, activeTitle)
+                                    },
+                                )
+                            }
                         }
                     }
                 }
-            }
-            session == null -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(32.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    CircularProgressIndicator(color = colors.accent)
-                    Spacer(modifier = Modifier.height(18.dp))
-                    Text(
-                        text = params.title ?: params.appId,
-                        style = type.headline,
-                        color = colors.primaryText,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = launchStage,
-                        style = type.footnote,
-                        color = colors.secondaryText,
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    LinearProgressIndicator(
-                        progress = { launchProgress },
-                        modifier = Modifier.fillMaxWidth(0.65f),
-                        color = colors.accent,
-                    )
+                session == null -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator(color = colors.accent)
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Text(
+                            text = params.title ?: params.appId,
+                            style = type.headline,
+                            color = colors.primaryText,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = launchStage,
+                            style = type.footnote,
+                            color = colors.secondaryText,
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        LinearProgressIndicator(
+                            progress = { launchProgress },
+                            modifier = Modifier.fillMaxWidth(0.65f),
+                            color = colors.accent,
+                        )
+                    }
                 }
-            }
-            else -> {
-                val activeSession = session!!
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                else -> {
+                    val activeSession = session!!
+                    val launchUrl = activeSession.localEntryUrl
+                        ?: "${MiniProgramRuntime.VIRTUAL_ORIGIN}${activeSession.entryPath}"
 
-                            val jsBridge = object {
-                                @JavascriptInterface
-                                fun invoke(callbackId: String, method: String, paramsJson: String) {
-                                    scope.launch(Dispatchers.IO) {
-                                        val parsedParams = runCatching {
-                                            JSONObject(paramsJson.ifBlank { "{}" })
-                                        }.getOrElse { JSONObject() }
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.databaseEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 
-                                        val localHandled: JSONObject? = when (method) {
-                                            "getSystemInfo", "getSystemInfoSync" -> {
-                                                val dm = ctx.resources.displayMetrics
-                                                JSONObject().apply {
-                                                    put("brand", Build.BRAND)
-                                                    put("model", Build.MODEL)
-                                                    put("system", "Android ${Build.VERSION.RELEASE}")
-                                                    put("platform", "android")
-                                                    put("pixelRatio", dm.density.toDouble())
-                                                    put("screenWidth", (dm.widthPixels / dm.density).toInt())
-                                                    put("screenHeight", (dm.heightPixels / dm.density).toInt())
-                                                    put("windowWidth", (dm.widthPixels / dm.density).toInt())
-                                                    put("windowHeight", (dm.heightPixels / dm.density).toInt())
-                                                    put("language", java.util.Locale.getDefault().toLanguageTag())
-                                                    put("SDKVersion", "3.4.0")
-                                                }
-                                            }
-                                            "setNavigationBarTitle" -> {
-                                                val title = parsedParams.optString("title")
-                                                if (title.isNotBlank()) {
-                                                    post { dynamicTitle = title }
-                                                }
-                                                JSONObject().put("errMsg", "setNavigationBarTitle:ok")
-                                            }
-                                            "showToast" -> {
-                                                val msg = parsedParams.optString("title")
-                                                if (msg.isNotBlank()) {
-                                                    post { toastText = msg }
-                                                }
-                                                JSONObject().put("errMsg", "showToast:ok")
-                                            }
-                                            "hideToast" -> {
-                                                post { toastText = null }
-                                                JSONObject().put("errMsg", "hideToast:ok")
-                                            }
-                                            "navigateTo" -> {
-                                                val url = parsedParams.optString("url")
-                                                if (url.isNotBlank()) {
-                                                    post {
-                                                        pageStack = (pageStack + url).takeLast(10)
-                                                        evaluateJavascript(
-                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
-                                                            null,
-                                                        )
-                                                    }
-                                                }
-                                                JSONObject().put("errMsg", "navigateTo:ok")
-                                            }
-                                            "redirectTo" -> {
-                                                val url = parsedParams.optString("url")
-                                                if (url.isNotBlank()) {
-                                                    post {
-                                                        pageStack = pageStack.dropLast(1) + url
-                                                        evaluateJavascript(
-                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
-                                                            null,
-                                                        )
-                                                    }
-                                                }
-                                                JSONObject().put("errMsg", "redirectTo:ok")
-                                            }
-                                            "reLaunch", "switchTab" -> {
-                                                val url = parsedParams.optString("url")
-                                                if (url.isNotBlank()) {
-                                                    post {
-                                                        pageStack = listOf(url)
-                                                        evaluateJavascript(
-                                                            "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, 1);",
-                                                            null,
-                                                        )
-                                                    }
-                                                }
-                                                JSONObject().put("errMsg", "$method:ok")
-                                            }
-                                            "navigateBack" -> {
-                                                val delta = parsedParams.optInt("delta", 1).coerceAtLeast(1)
+                                val jsBridge = object {
+                                    @JavascriptInterface
+                                    fun invoke(callbackId: String, method: String, paramsJson: String) {
+                                        if (disposed.get()) return
+                                        sessionScope.launch(Dispatchers.IO) {
+                                            if (disposed.get()) return@launch
+                                            val parsedParams = runCatching {
+                                                JSONObject(paramsJson.ifBlank { "{}" })
+                                            }.getOrElse { JSONObject() }
+
+                                            // 1. Explicit capability degradation (NO silent no-op, NO fake success).
+                                            val unsupported = MiniProgramUnsupportedCapabilities.match(method, parsedParams)
+                                            if (unsupported != null) {
                                                 post {
-                                                    val remaining = if (pageStack.size > delta) {
-                                                        pageStack.dropLast(delta)
-                                                    } else {
-                                                        pageStack.take(1)
+                                                    if (!disposed.get()) {
+                                                        unsupportedBanner = unsupported
+                                                        showToastHud(unsupported.title, icon = "error", durationMs = 2200L)
                                                     }
-                                                    pageStack = remaining
-                                                    val top = remaining.lastOrNull().orEmpty()
-                                                    evaluateJavascript(
-                                                        "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(top)}, ${remaining.size});",
-                                                        null,
+                                                }
+                                                resolveJsCallback(
+                                                    callbackId,
+                                                    MiniProgramUnsupportedCapabilities.buildErrorPayload(method, unsupported),
+                                                )
+                                                return@launch
+                                            }
+
+                                            // 2. openBusinessView -> native phone fallback rule.
+                                            if (method == "openBusinessView" &&
+                                                MiniProgramRuntime.shouldFallbackOpenBusinessViewToNativePhone(
+                                                    parsedParams.optString("businessType"),
+                                                )
+                                            ) {
+                                                resolveJsCallback(
+                                                    callbackId,
+                                                    JSONObject(MiniProgramRuntime.OPEN_BUSINESS_VIEW_NATIVE_PHONE_FALLBACK_JSON),
+                                                )
+                                                return@launch
+                                            }
+
+                                            val localHandled: JSONObject? = when (method) {
+                                                "getSystemInfo", "getSystemInfoSync" -> {
+                                                    val dm = ctx.resources.displayMetrics
+                                                    JSONObject().apply {
+                                                        put("brand", Build.BRAND)
+                                                        put("model", Build.MODEL)
+                                                        put("system", "Android ${Build.VERSION.RELEASE}")
+                                                        put("platform", "android")
+                                                        put("pixelRatio", dm.density.toDouble())
+                                                        put("screenWidth", (dm.widthPixels / dm.density).toInt())
+                                                        put("screenHeight", (dm.heightPixels / dm.density).toInt())
+                                                        put("windowWidth", (dm.widthPixels / dm.density).toInt())
+                                                        put("windowHeight", (dm.heightPixels / dm.density).toInt())
+                                                        put("language", java.util.Locale.getDefault().toLanguageTag())
+                                                        put("SDKVersion", "3.4.0")
+                                                    }
+                                                }
+                                                "setNavigationBarTitle" -> {
+                                                    val title = parsedParams.optString("title")
+                                                    if (title.isNotBlank()) {
+                                                        post { if (!disposed.get()) dynamicTitle = title }
+                                                    }
+                                                    JSONObject().put("errMsg", "setNavigationBarTitle:ok")
+                                                }
+                                                "setNavigationBarColor" -> {
+                                                    val nextStyle = MiniProgramHostUiRules.resolveNavigationBarStyle(
+                                                        backgroundHex = parsedParams.optString("backgroundColor").ifBlank { null },
+                                                        frontColorHex = parsedParams.optString("frontColor").ifBlank { null },
+                                                        fallbackLightForeground = navStyle.lightForeground,
                                                     )
+                                                    post { if (!disposed.get()) navStyle = nextStyle }
+                                                    JSONObject().put("errMsg", "setNavigationBarColor:ok")
                                                 }
-                                                JSONObject().put("errMsg", "navigateBack:ok")
-                                            }
-                                            "setStorage", "setStorageSync" -> {
-                                                val key = parsedParams.optString("key")
-                                                val data = parsedParams.opt("data")?.toString().orEmpty()
-                                                if (key.isNotBlank()) {
-                                                    mpStoragePrefs.edit().putString(key, data).apply()
+                                                "showNavigationBarLoading" -> {
+                                                    post { if (!disposed.get()) navLoading = true }
+                                                    JSONObject().put("errMsg", "showNavigationBarLoading:ok")
                                                 }
-                                                JSONObject().put("errMsg", "$method:ok")
-                                            }
-                                            "getStorage", "getStorageSync" -> {
-                                                val key = parsedParams.optString("key")
-                                                val value = if (key.isNotBlank()) mpStoragePrefs.getString(key, null) else null
-                                                JSONObject().put("data", value ?: JSONObject.NULL).put("errMsg", "$method:ok")
-                                            }
-                                            "removeStorage", "removeStorageSync" -> {
-                                                val key = parsedParams.optString("key")
-                                                if (key.isNotBlank()) mpStoragePrefs.edit().remove(key).apply()
-                                                JSONObject().put("errMsg", "$method:ok")
-                                            }
-                                            "clearStorage", "clearStorageSync" -> {
-                                                mpStoragePrefs.edit().clear().apply()
-                                                JSONObject().put("errMsg", "$method:ok")
-                                            }
-                                            "setClipboardData" -> {
-                                                val data = parsedParams.optString("data")
-                                                post {
+                                                "hideNavigationBarLoading" -> {
+                                                    post { if (!disposed.get()) navLoading = false }
+                                                    JSONObject().put("errMsg", "hideNavigationBarLoading:ok")
+                                                }
+                                                "showToast" -> {
+                                                    val msg = parsedParams.optString("title")
+                                                    val icon = parsedParams.optString("icon", "success")
+                                                    val duration = parsedParams.optLong("duration", 1500L)
+                                                    val mask = parsedParams.optBoolean("mask", false)
+                                                    if (msg.isNotBlank()) {
+                                                        post { showToastHud(msg, icon = icon, durationMs = duration, mask = mask) }
+                                                    }
+                                                    JSONObject().put("errMsg", "showToast:ok")
+                                                }
+                                                "hideToast" -> {
+                                                    post {
+                                                        if (hudState is MiniProgramHudState.Toast) hideHud()
+                                                    }
+                                                    JSONObject().put("errMsg", "hideToast:ok")
+                                                }
+                                                "showLoading" -> {
+                                                    val msg = parsedParams.optString("title").ifBlank { "加载中…" }
+                                                    val mask = parsedParams.optBoolean("mask", true)
+                                                    post { showLoadingHud(msg, mask = mask) }
+                                                    JSONObject().put("errMsg", "showLoading:ok")
+                                                }
+                                                "hideLoading" -> {
+                                                    post {
+                                                        if (hudState is MiniProgramHudState.Loading) hideHud()
+                                                    }
+                                                    JSONObject().put("errMsg", "hideLoading:ok")
+                                                }
+                                                "showActionSheet" -> {
+                                                    val rawItems = parsedParams.optJSONArray("itemList")
+                                                    val items = buildList {
+                                                        if (rawItems != null) {
+                                                            for (i in 0 until rawItems.length()) {
+                                                                val entry = rawItems.optString(i).trim()
+                                                                if (entry.isNotEmpty()) add(entry)
+                                                            }
+                                                        }
+                                                    }
+                                                    if (items.isEmpty()) {
+                                                        JSONObject().put("error", "showActionSheet:fail empty itemList")
+                                                    } else {
+                                                        val cb = MiniProgramOneShotCallback(callbackId, ::resolveJsCallback)
+                                                        val alertText = parsedParams.optString("alertText").ifBlank { null }
+                                                        val itemColor = MiniProgramHostUiRules.parseHexColorArgb(
+                                                            parsedParams.optString("itemColor").ifBlank { null },
+                                                        )
+                                                        post {
+                                                            if (disposed.get()) {
+                                                                cb.complete(JSONObject().put("error", "showActionSheet:fail host closed"))
+                                                            } else {
+                                                                actionSheetPrompt?.callback?.complete(
+                                                                    JSONObject().put("error", "showActionSheet:fail superseded"),
+                                                                )
+                                                                actionSheetPrompt = PendingActionSheetPrompt(
+                                                                    callback = cb,
+                                                                    alertText = alertText,
+                                                                    items = items,
+                                                                    itemColorArgb = itemColor,
+                                                                )
+                                                            }
+                                                        }
+                                                        return@launch
+                                                    }
+                                                }
+                                                "showPicker", "openPicker" -> {
+                                                    val rawRange = parsedParams.optJSONArray("range")
+                                                        ?: parsedParams.optJSONArray("items")
+                                                    val items = buildList {
+                                                        if (rawRange != null) {
+                                                            for (i in 0 until rawRange.length()) {
+                                                                add(rawRange.optString(i))
+                                                            }
+                                                        }
+                                                    }
+                                                    if (items.isEmpty()) {
+                                                        JSONObject().put("error", "$method:fail empty range")
+                                                    } else {
+                                                        val cb = MiniProgramOneShotCallback(callbackId, ::resolveJsCallback)
+                                                        val title = parsedParams.optString("title").ifBlank { "选择项目" }
+                                                        val initialIndex = parsedParams.optInt("value", 0)
+                                                        post {
+                                                            if (disposed.get()) {
+                                                                cb.complete(JSONObject().put("error", "$method:fail host closed"))
+                                                            } else {
+                                                                pickerPrompt?.callback?.complete(
+                                                                    JSONObject().put("error", "$method:fail superseded"),
+                                                                )
+                                                                pickerPrompt = PendingPickerPrompt(
+                                                                    callback = cb,
+                                                                    title = title,
+                                                                    items = items,
+                                                                    initialIndex = initialIndex,
+                                                                )
+                                                            }
+                                                        }
+                                                        return@launch
+                                                    }
+                                                }
+                                                "showModal" -> {
+                                                    val cb = MiniProgramOneShotCallback(callbackId, ::resolveJsCallback)
+                                                    post {
+                                                        if (disposed.get()) {
+                                                            cb.complete(JSONObject().put("error", "showModal:fail host closed"))
+                                                        } else {
+                                                            modalPrompt?.callback?.complete(
+                                                                JSONObject().put("error", "showModal:fail superseded"),
+                                                            )
+                                                            modalPrompt = PendingModalPrompt(
+                                                                callback = cb,
+                                                                title = parsedParams.optString("title").ifBlank { "提示" },
+                                                                content = parsedParams.optString("content"),
+                                                                confirmText = parsedParams.optString("confirmText").ifBlank { "确定" },
+                                                                cancelText = parsedParams.optString("cancelText").ifBlank { "取消" },
+                                                                showCancel = parsedParams.optBoolean("showCancel", true),
+                                                                confirmColorArgb = MiniProgramHostUiRules.parseHexColorArgb(
+                                                                    parsedParams.optString("confirmColor").ifBlank { null },
+                                                                ),
+                                                                cancelColorArgb = MiniProgramHostUiRules.parseHexColorArgb(
+                                                                    parsedParams.optString("cancelColor").ifBlank { null },
+                                                                ),
+                                                                editable = parsedParams.optBoolean("editable", false),
+                                                                placeholderText = parsedParams.optString("placeholderText"),
+                                                            )
+                                                        }
+                                                    }
+                                                    return@launch
+                                                }
+                                                "navigateTo" -> {
+                                                    val url = parsedParams.optString("url")
+                                                    if (url.isNotBlank()) {
+                                                        post {
+                                                            if (!disposed.get()) {
+                                                                pageStack = (pageStack + url).takeLast(10)
+                                                                evaluateJavascript(
+                                                                    "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
+                                                                    null,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    JSONObject().put("errMsg", "navigateTo:ok")
+                                                }
+                                                "redirectTo" -> {
+                                                    val url = parsedParams.optString("url")
+                                                    if (url.isNotBlank()) {
+                                                        post {
+                                                            if (!disposed.get()) {
+                                                                pageStack = pageStack.dropLast(1) + url
+                                                                evaluateJavascript(
+                                                                    "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, ${pageStack.size});",
+                                                                    null,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    JSONObject().put("errMsg", "redirectTo:ok")
+                                                }
+                                                "reLaunch", "switchTab" -> {
+                                                    val url = parsedParams.optString("url")
+                                                    if (url.isNotBlank()) {
+                                                        post {
+                                                            if (!disposed.get()) {
+                                                                pageStack = listOf(url)
+                                                                evaluateJavascript(
+                                                                    "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(url)}, 1);",
+                                                                    null,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    JSONObject().put("errMsg", "$method:ok")
+                                                }
+                                                "navigateBack" -> {
+                                                    val delta = parsedParams.optInt("delta", 1).coerceAtLeast(1)
+                                                    post {
+                                                        if (!disposed.get()) {
+                                                            val remaining = if (pageStack.size > delta) {
+                                                                pageStack.dropLast(delta)
+                                                            } else {
+                                                                pageStack.take(1)
+                                                            }
+                                                            pageStack = remaining
+                                                            val top = remaining.lastOrNull().orEmpty()
+                                                            evaluateJavascript(
+                                                                "window.__xmOnRouteChange && window.__xmOnRouteChange(${JSONObject.quote(top)}, ${remaining.size});",
+                                                                null,
+                                                            )
+                                                        }
+                                                    }
+                                                    JSONObject().put("errMsg", "navigateBack:ok")
+                                                }
+                                                "setStorage", "setStorageSync" -> {
+                                                    val key = parsedParams.optString("key")
+                                                    val data = parsedParams.opt("data")?.toString().orEmpty()
+                                                    if (key.isNotBlank()) {
+                                                        mpStoragePrefs.edit().putString(key, data).apply()
+                                                    }
+                                                    JSONObject().put("errMsg", "$method:ok")
+                                                }
+                                                "getStorage", "getStorageSync" -> {
+                                                    val key = parsedParams.optString("key")
+                                                    val value = if (key.isNotBlank()) mpStoragePrefs.getString(key, null) else null
+                                                    JSONObject().put("data", value ?: JSONObject.NULL).put("errMsg", "$method:ok")
+                                                }
+                                                "removeStorage", "removeStorageSync" -> {
+                                                    val key = parsedParams.optString("key")
+                                                    if (key.isNotBlank()) mpStoragePrefs.edit().remove(key).apply()
+                                                    JSONObject().put("errMsg", "$method:ok")
+                                                }
+                                                "clearStorage", "clearStorageSync" -> {
+                                                    mpStoragePrefs.edit().clear().apply()
+                                                    JSONObject().put("errMsg", "$method:ok")
+                                                }
+                                                "setClipboardData" -> {
+                                                    val data = parsedParams.optString("data")
+                                                    post {
+                                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("miniprogram", data))
+                                                        showToastHud("内容已复制", icon = "success", durationMs = 1500L)
+                                                    }
+                                                    JSONObject().put("errMsg", "setClipboardData:ok")
+                                                }
+                                                "getClipboardData" -> {
                                                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                    cm?.setPrimaryClip(ClipData.newPlainText("miniprogram", data))
-                                                    toastText = "内容已复制"
+                                                    val text = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                                    JSONObject().put("data", text).put("errMsg", "getClipboardData:ok")
                                                 }
-                                                JSONObject().put("errMsg", "setClipboardData:ok")
-                                            }
-                                            "getClipboardData" -> {
-                                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                val text = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                                                JSONObject().put("data", text).put("errMsg", "getClipboardData:ok")
-                                            }
-                                            "getPhoneNumber", "getRealtimePhoneNumber", "weappGetPhoneNumber" -> {
-                                                val openType = if (
-                                                    method == "getRealtimePhoneNumber" ||
-                                                    parsedParams.optString("openType") == "getRealtimePhoneNumber"
-                                                ) {
-                                                    "getRealtimePhoneNumber"
-                                                } else {
-                                                    "getPhoneNumber"
+                                                "getPhoneNumber", "getRealtimePhoneNumber", "weappGetPhoneNumber" -> {
+                                                    val openType = if (
+                                                        method == "getRealtimePhoneNumber" ||
+                                                        parsedParams.optString("openType") == "getRealtimePhoneNumber"
+                                                    ) {
+                                                        "getRealtimePhoneNumber"
+                                                    } else {
+                                                        "getPhoneNumber"
+                                                    }
+                                                    val prepReply = runCatching {
+                                                        forwardedCall(
+                                                            JSONObject().apply {
+                                                                put("action", "miniprogram_bridge")
+                                                                put("session_id", activeSession.sessionId)
+                                                                put("method", "getPhoneNumberPrepare")
+                                                                put("params", JSONObject().put("openType", openType))
+                                                            },
+                                                        )
+                                                    }.getOrElse { failure ->
+                                                        JSONObject().put("error", failure.message ?: "getPhoneNumber:fail")
+                                                    }
+                                                    val resultObj = prepReply.optJSONObject("result") ?: prepReply
+                                                    val token = resultObj.optString("token")
+                                                    if (token.isNotBlank()) {
+                                                        val cb = MiniProgramOneShotCallback(callbackId, ::resolveJsCallback)
+                                                        post {
+                                                            if (disposed.get()) {
+                                                                cb.complete(JSONObject().put("error", "getPhoneNumber:fail host closed"))
+                                                            } else {
+                                                                phoneAuthPrompt?.callback?.complete(
+                                                                    JSONObject().put("error", "getPhoneNumber:fail superseded"),
+                                                                )
+                                                                phoneAuthPrompt = PendingPhoneAuthPrompt(
+                                                                    callback = cb,
+                                                                    sessionId = activeSession.sessionId,
+                                                                    token = token,
+                                                                    appName = resultObj.optString("appName").ifBlank {
+                                                                        dynamicTitle ?: activeSession.title
+                                                                    },
+                                                                    maskedMobile = resultObj.optString("maskedMobile").ifBlank { "微信绑定手机号" },
+                                                                    subLabel = resultObj.optString("subLabel").ifBlank { "微信绑定号码" },
+                                                                    isRealtime = openType == "getRealtimePhoneNumber",
+                                                                )
+                                                            }
+                                                        }
+                                                        return@launch
+                                                    }
+                                                    prepReply
                                                 }
-                                                val prepReply = runCatching {
+                                                "getLocation" -> MiniProgramDeviceApis.getLocation(ctx)
+                                                "getNetworkType" -> MiniProgramDeviceApis.getNetworkType(ctx)
+                                                "getBatteryInfo", "getBatteryInfoSync" -> MiniProgramDeviceApis.getBatteryInfo(ctx)
+                                                "vibrateShort" -> MiniProgramDeviceApis.vibrate(
+                                                    ctx,
+                                                    isLong = false,
+                                                    intensity = parsedParams.optString("type", "medium"),
+                                                )
+                                                "vibrateLong" -> MiniProgramDeviceApis.vibrate(ctx, isLong = true)
+                                                "setKeepScreenOn" -> MiniProgramDeviceApis.setKeepScreenOn(
+                                                    ctx,
+                                                    parsedParams.optBoolean("keepScreenOn", false),
+                                                )
+                                                "setScreenBrightness" -> MiniProgramDeviceApis.setScreenBrightness(
+                                                    ctx,
+                                                    parsedParams.optDouble("value", 0.5).toFloat(),
+                                                )
+                                                "getScreenBrightness" -> MiniProgramDeviceApis.getScreenBrightness(ctx)
+                                                "chooseImage", "chooseMedia" -> {
+                                                    val mediaTypes = parsedParams.optJSONArray("mediaType")
+                                                    val wantsVideo = mediaTypes != null && (0 until mediaTypes.length()).any {
+                                                        mediaTypes.optString(it).equals("video", ignoreCase = true)
+                                                    }
+                                                    val mimes = if (wantsVideo) arrayOf("image/*", "video/*") else arrayOf("image/*")
+                                                    val cb = MiniProgramOneShotCallback(callbackId, ::resolveJsCallback)
+                                                    post {
+                                                        if (disposed.get()) {
+                                                            cb.complete(JSONObject().put("error", "$method:fail host closed"))
+                                                        } else {
+                                                            pendingMediaCallback?.complete(
+                                                                JSONObject().put("error", "$method:fail superseded"),
+                                                            )
+                                                            pendingMediaCallback = cb
+                                                            runCatching { mediaPickerLauncher.launch(mimes) }.onFailure { err ->
+                                                                pendingMediaCallback = null
+                                                                cb.complete(
+                                                                    JSONObject().put("error", "$method:fail ${err.message}"),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    return@launch
+                                                }
+                                                else -> {
+                                                    when {
+                                                        method.startsWith("cloud.") || method == "callFunction" || method.startsWith("cloudDb") -> {
+                                                            cloudAdapter?.handleMethod(method, parsedParams)
+                                                                ?: JSONObject().put("error", "$method:fail cloud adapter unavailable")
+                                                        }
+                                                        else -> bleBridge.handle(method, parsedParams)
+                                                    }
+                                                }
+                                            }
+
+                                            val reply = localHandled ?: if (activeSession.localBundleSubdirectory != null) {
+                                                JSONObject().put("error", "$method:fail unsupported in offline bundle")
+                                            } else {
+                                                runCatching {
                                                     forwardedCall(
                                                         JSONObject().apply {
                                                             put("action", "miniprogram_bridge")
                                                             put("session_id", activeSession.sessionId)
-                                                            put("method", "getPhoneNumberPrepare")
-                                                            put("params", JSONObject().put("openType", openType))
+                                                            put("method", method)
+                                                            put("params", parsedParams)
                                                         },
                                                     )
                                                 }.getOrElse { failure ->
-                                                    JSONObject().put("error", failure.message ?: "getPhoneNumber:fail")
-                                                }
-                                                val resultObj = prepReply.optJSONObject("result") ?: prepReply
-                                                val token = resultObj.optString("token")
-                                                if (token.isNotBlank()) {
-                                                    post {
-                                                        phoneAuthPrompt = PendingPhoneAuthPrompt(
-                                                            callbackId = callbackId,
-                                                            sessionId = activeSession.sessionId,
-                                                            token = token,
-                                                            appName = resultObj.optString("appName").ifBlank {
-                                                                dynamicTitle ?: activeSession.title
-                                                            },
-                                                            maskedMobile = resultObj.optString("maskedMobile").ifBlank { "微信绑定手机号" },
-                                                            subLabel = resultObj.optString("subLabel").ifBlank { "微信绑定号码" },
-                                                            isRealtime = openType == "getRealtimePhoneNumber",
-                                                        )
-                                                    }
-                                                    return@launch
-                                                }
-                                                prepReply
-                                            }
-                                            "getLocation" -> MiniProgramDeviceApis.getLocation(ctx)
-                                            "getNetworkType" -> MiniProgramDeviceApis.getNetworkType(ctx)
-                                            "getBatteryInfo", "getBatteryInfoSync" -> MiniProgramDeviceApis.getBatteryInfo(ctx)
-                                            "vibrateShort" -> MiniProgramDeviceApis.vibrate(
-                                                ctx,
-                                                isLong = false,
-                                                intensity = parsedParams.optString("type", "medium"),
-                                            )
-                                            "vibrateLong" -> MiniProgramDeviceApis.vibrate(ctx, isLong = true)
-                                            "setKeepScreenOn" -> MiniProgramDeviceApis.setKeepScreenOn(
-                                                ctx,
-                                                parsedParams.optBoolean("keepScreenOn", false),
-                                            )
-                                            "setScreenBrightness" -> MiniProgramDeviceApis.setScreenBrightness(
-                                                ctx,
-                                                parsedParams.optDouble("value", 0.5).toFloat(),
-                                            )
-                                            "getScreenBrightness" -> MiniProgramDeviceApis.getScreenBrightness(ctx)
-                                            "chooseImage", "chooseMedia" -> {
-                                                val mediaTypes = parsedParams.optJSONArray("mediaType")
-                                                val wantsVideo = mediaTypes != null && (0 until mediaTypes.length()).any {
-                                                    mediaTypes.optString(it).equals("video", ignoreCase = true)
-                                                }
-                                                val mimes = if (wantsVideo) arrayOf("image/*", "video/*") else arrayOf("image/*")
-                                                post {
-                                                    pendingMediaCallbackId = callbackId
-                                                    runCatching { mediaPickerLauncher.launch(mimes) }.onFailure { err ->
-                                                        pendingMediaCallbackId = null
-                                                        resolveJsCallback(
-                                                            callbackId,
-                                                            JSONObject().put("error", "$method:fail ${err.message}"),
-                                                        )
-                                                    }
-                                                }
-                                                return@launch
-                                            }
-                                            "showModal" -> {
-                                                post {
-                                                    modalPrompt = PendingModalPrompt(
-                                                        callbackId = callbackId,
-                                                        title = parsedParams.optString("title").ifBlank { "提示" },
-                                                        content = parsedParams.optString("content"),
-                                                        confirmText = parsedParams.optString("confirmText").ifBlank { "确定" },
-                                                        cancelText = parsedParams.optString("cancelText").ifBlank { "取消" },
-                                                        showCancel = parsedParams.optBoolean("showCancel", true),
-                                                    )
-                                                }
-                                                return@launch
-                                            }
-                                            else -> {
-                                                when {
-                                                    method.startsWith("cloud.") || method == "callFunction" || method.startsWith("cloudDb") -> {
-                                                        cloudAdapter?.handleMethod(method, parsedParams)
-                                                            ?: JSONObject().put("error", "$method:fail cloud adapter unavailable")
-                                                    }
-                                                    else -> bleBridge.handle(method, parsedParams)
+                                                    JSONObject().put("error", failure.message ?: "bridge_error")
                                                 }
                                             }
-                                        }
-
-                                        val reply = localHandled ?: runCatching {
-                                            forwardedCall(
-                                                JSONObject().apply {
-                                                    put("action", "miniprogram_bridge")
-                                                    put("session_id", activeSession.sessionId)
-                                                    put("method", method)
-                                                    put("params", parsedParams)
-                                                },
-                                            )
-                                        }.getOrElse { failure ->
-                                            JSONObject().put("error", failure.message ?: "bridge_error")
-                                        }
-                                        val quotedPayload = JSONObject.quote(reply.toString())
-                                        val quotedId = JSONObject.quote(callbackId)
-                                        post {
-                                            evaluateJavascript(
-                                                "window.__xmBridgeResolve && window.__xmBridgeResolve($quotedId, $quotedPayload);",
-                                                null,
-                                            )
+                                            resolveJsCallback(callbackId, reply)
                                         }
                                     }
                                 }
-                            }
-                            addJavascriptInterface(jsBridge, "AndroidMiniProgramBridge")
+                                addJavascriptInterface(jsBridge, "AndroidMiniProgramBridge")
 
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): WebResourceResponse? {
-                                    val uri = request?.url ?: return null
-                                    if (uri.host != MiniProgramRuntime.VIRTUAL_HOST) {
-                                        return super.shouldInterceptRequest(view, request)
-                                    }
-                                    val assetPath = uri.encodedPath?.ifBlank { activeSession.entryPath }
-                                        ?: activeSession.entryPath
-                                    val reply = runCatching {
-                                        runBlocking(Dispatchers.IO) {
-                                            forwardedCall(
-                                                JSONObject().apply {
-                                                    put("action", "miniprogram_asset")
-                                                    put("session_id", activeSession.sessionId)
-                                                    put("path", assetPath)
-                                                },
-                                            )
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                                        val clean = title?.trim().orEmpty()
+                                        if (clean.isNotEmpty() && !clean.startsWith("http") && !disposed.get()) {
+                                            dynamicTitle = clean
                                         }
-                                    }.getOrNull() ?: return WebResourceResponse(
-                                        "text/plain",
-                                        "UTF-8",
-                                        404,
-                                        "Not Found",
-                                        emptyMap(),
-                                        ByteArrayInputStream(ByteArray(0)),
-                                    )
-                                    val payload = MiniProgramRuntime.parseAssetReply(reply, assetPath)
-                                        ?: return WebResourceResponse(
+                                    }
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): WebResourceResponse? {
+                                        val uri = request?.url ?: return null
+
+                                        // 1. Offline bundled assets via virtual HTTPS host.
+                                        when (
+                                            val route = MiniProgramLocalAssetRouter.resolveRequest(
+                                                scheme = uri.scheme,
+                                                host = uri.host,
+                                                rawPath = uri.encodedPath,
+                                                allowedSubdirectory = activeSession.localBundleSubdirectory,
+                                            )
+                                        ) {
+                                            is LocalAssetRouteResult.Rejected -> {
+                                                return WebResourceResponse(
+                                                    "text/plain",
+                                                    "UTF-8",
+                                                    403,
+                                                    "Forbidden",
+                                                    emptyMap(),
+                                                    ByteArrayInputStream(route.reason.toByteArray(Charsets.UTF_8)),
+                                                )
+                                            }
+                                            is LocalAssetRouteResult.Resolved -> {
+                                                val stream = runCatching {
+                                                    ctx.assets.open(route.assetPath)
+                                                }.getOrNull() ?: return WebResourceResponse(
+                                                    "text/plain",
+                                                    "UTF-8",
+                                                    404,
+                                                    "Not Found",
+                                                    MiniProgramLocalAssetRouter.responseHeaders(),
+                                                    ByteArrayInputStream("Asset not found: ${route.relativePath}".toByteArray(Charsets.UTF_8)),
+                                                )
+                                                return WebResourceResponse(
+                                                    route.mimeType,
+                                                    route.encoding,
+                                                    200,
+                                                    "OK",
+                                                    MiniProgramLocalAssetRouter.responseHeaders(),
+                                                    stream,
+                                                )
+                                            }
+                                            LocalAssetRouteResult.NotIntercepted -> Unit
+                                        }
+
+                                        // 2. Runtime Rust-hosted assets via miniprogram.local.
+                                        if (uri.host != MiniProgramRuntime.VIRTUAL_HOST) {
+                                            return super.shouldInterceptRequest(view, request)
+                                        }
+                                        val assetPath = uri.encodedPath?.ifBlank { activeSession.entryPath }
+                                            ?: activeSession.entryPath
+                                        val reply = runCatching {
+                                            runBlocking(Dispatchers.IO) {
+                                                forwardedCall(
+                                                    JSONObject().apply {
+                                                        put("action", "miniprogram_asset")
+                                                        put("session_id", activeSession.sessionId)
+                                                        put("path", assetPath)
+                                                    },
+                                                )
+                                            }
+                                        }.getOrNull() ?: return WebResourceResponse(
                                             "text/plain",
                                             "UTF-8",
                                             404,
@@ -1065,66 +1477,125 @@ internal fun MiniProgramHostScreen(
                                             emptyMap(),
                                             ByteArrayInputStream(ByteArray(0)),
                                         )
-                                    return WebResourceResponse(
-                                        payload.mimeType,
-                                        payload.encoding,
-                                        200,
-                                        "OK",
-                                        mapOf(
-                                            "Access-Control-Allow-Origin" to MiniProgramRuntime.VIRTUAL_ORIGIN,
-                                            "Cache-Control" to "no-store",
-                                        ),
-                                        ByteArrayInputStream(payload.bytes),
-                                    )
+                                        val payload = MiniProgramRuntime.parseAssetReply(reply, assetPath)
+                                            ?: return WebResourceResponse(
+                                                "text/plain",
+                                                "UTF-8",
+                                                404,
+                                                "Not Found",
+                                                emptyMap(),
+                                                ByteArrayInputStream(ByteArray(0)),
+                                            )
+                                        return WebResourceResponse(
+                                            payload.mimeType,
+                                            payload.encoding,
+                                            200,
+                                            "OK",
+                                            mapOf(
+                                                "Access-Control-Allow-Origin" to MiniProgramRuntime.VIRTUAL_ORIGIN,
+                                                "Cache-Control" to "no-store",
+                                            ),
+                                            ByteArrayInputStream(payload.bytes),
+                                        )
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        if (disposed.get()) return
+                                        webCanGoBack = view?.canGoBack() == true
+                                        view?.evaluateJavascript(MiniProgramRuntime.BRIDGE_BOOTSTRAP_JS, null)
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?,
+                                    ) {
+                                        if (request?.isForMainFrame == true && !disposed.get()) {
+                                            val desc = error?.description?.toString().orEmpty().ifBlank { "页面加载失败" }
+                                            errorMessage = "离线页面加载失败：$desc"
+                                        }
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean {
+                                        val uri: Uri = request?.url ?: return false
+                                        if (MiniProgramLocalAssetRouter.isLocalAssetHost(uri.host)) {
+                                            val route = MiniProgramLocalAssetRouter.resolveRequest(
+                                                scheme = uri.scheme,
+                                                host = uri.host,
+                                                rawPath = uri.encodedPath,
+                                                allowedSubdirectory = activeSession.localBundleSubdirectory,
+                                            )
+                                            return route !is LocalAssetRouteResult.Resolved
+                                        }
+                                        if (uri.host == MiniProgramRuntime.VIRTUAL_HOST) return false
+                                        val scheme = uri.scheme?.lowercase()
+                                        if (scheme == "http" || scheme == "https") {
+                                            if (activeSession.localBundleSubdirectory != null && onOpenFallbackWebUrl != null) {
+                                                onOpenFallbackWebUrl(uri.toString(), activeTitle)
+                                                return true
+                                            }
+                                            return false
+                                        }
+                                        return true
+                                    }
                                 }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    view?.evaluateJavascript(MiniProgramRuntime.BRIDGE_BOOTSTRAP_JS, null)
-                                }
-
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): Boolean {
-                                    val uri: Uri = request?.url ?: return false
-                                    if (uri.host == MiniProgramRuntime.VIRTUAL_HOST) return false
-                                    val scheme = uri.scheme?.lowercase()
-                                    return scheme != "http" && scheme != "https"
-                                }
+                                webViewRef = this
+                                loadUrl(launchUrl)
                             }
+                        },
+                    )
+                }
+            }
+        }
 
-                            webViewRef = this
-                            loadUrl("${MiniProgramRuntime.VIRTUAL_ORIGIN}${activeSession.entryPath}")
-                        }
-                    },
-                )
-            }
+        hudState?.let { hud ->
+            MiniProgramHudOverlay(hud = hud)
         }
-        toastText?.let { msg ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 20.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = msg,
-                    style = type.footnote,
-                    color = Color.White,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black.copy(alpha = 0.78f))
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-            }
-        }
+    }
+
+    if (showMoreMenu) {
+        val currentTitle = dynamicTitle ?: session?.title ?: params.title ?: params.appId
+        MiniProgramMoreMenuDialog(
+            title = currentTitle,
+            appId = session?.appId ?: params.appId,
+            isOfflineBundle = session?.localBundleSubdirectory != null,
+            explicitFallbackWebUrl = explicitFallbackUrl,
+            onRelaunch = {
+                val old = webViewRef
+                webViewRef = null
+                if (old != null) teardownWebViewSafely(old)
+                relaunchNonce++
+            },
+            onOpenFallbackWebUrl = onOpenFallbackWebUrl?.let { openWeb ->
+                { url ->
+                    onClose()
+                    openWeb(url, currentTitle)
+                }
+            },
+            onCopyAppId = {
+                val id = session?.appId ?: params.appId
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("miniprogram_appid", id))
+                showToastHud("已复制 AppID", icon = "success")
+            },
+            onClearStorage = {
+                mpStoragePrefs.edit().clear().apply()
+                webViewRef?.evaluateJavascript("try{localStorage.clear();sessionStorage.clear();}catch(e){}", null)
+                showToastHud("已清除本地缓存", icon = "success")
+            },
+            onDismiss = { showMoreMenu = false },
+        )
     }
 
     phoneAuthPrompt?.let { prompt ->
         fun submitDecision(allow: Boolean) {
             if (phoneAuthSubmitting) return
             phoneAuthSubmitting = true
-            scope.launch(Dispatchers.IO) {
+            sessionScope.launch(Dispatchers.IO) {
                 val confirmReply = runCatching {
                     forwardedCall(
                         JSONObject().apply {
@@ -1142,16 +1613,8 @@ internal fun MiniProgramHostScreen(
                 }.getOrElse { failure ->
                     JSONObject().put("error", failure.message ?: "getPhoneNumber:fail")
                 }
-                val quotedPayload = JSONObject.quote(confirmReply.toString())
-                val quotedId = JSONObject.quote(prompt.callbackId)
-                webViewRef?.post {
-                    webViewRef?.evaluateJavascript(
-                        "window.__xmBridgeResolve && window.__xmBridgeResolve($quotedId, $quotedPayload);",
-                        null,
-                    )
-                    phoneAuthSubmitting = false
-                    phoneAuthPrompt = null
-                } ?: run {
+                prompt.callback.complete(confirmReply)
+                sessionScope.launch(Dispatchers.Main.immediate) {
                     phoneAuthSubmitting = false
                     phoneAuthPrompt = null
                 }
@@ -1201,67 +1664,49 @@ internal fun MiniProgramHostScreen(
     }
 
     modalPrompt?.let { modal ->
-        PyDialog(
-            title = modal.title,
-            onDismiss = {
-                modalPrompt = null
-                resolveJsCallback(
-                    modal.callbackId,
-                    JSONObject().put("confirm", false).put("cancel", true).put("errMsg", "showModal:ok"),
-                )
-            },
-            size = PyDialogSize.Sm,
-            actions = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    PyPrimaryButton(
-                        text = modal.confirmText,
-                        onClick = {
-                            modalPrompt = null
-                            resolveJsCallback(
-                                modal.callbackId,
-                                JSONObject().put("confirm", true).put("cancel", false).put("errMsg", "showModal:ok"),
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (modal.showCancel) {
-                        PySecondaryButton(
-                            text = modal.cancelText,
-                            onClick = {
-                                modalPrompt = null
-                                resolveJsCallback(
-                                    modal.callbackId,
-                                    JSONObject().put("confirm", false).put("cancel", true).put("errMsg", "showModal:ok"),
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            },
-        ) {
-            if (modal.content.isNotBlank()) {
-                Text(modal.content, style = type.body, color = colors.primaryText)
-            }
-        }
+        MiniProgramModalDialog(
+            modal = modal,
+            onResolved = { modalPrompt = null },
+        )
+    }
+
+    actionSheetPrompt?.let { sheet ->
+        MiniProgramActionSheetDialog(
+            prompt = sheet,
+            onResolved = { actionSheetPrompt = null },
+        )
+    }
+
+    pickerPrompt?.let { picker ->
+        MiniProgramPickerDialog(
+            prompt = picker,
+            onResolved = { pickerPrompt = null },
+        )
     }
 }
 
-private data class PendingModalPrompt(
-    val callbackId: String,
-    val title: String,
-    val content: String,
-    val confirmText: String,
-    val cancelText: String,
-    val showCancel: Boolean,
-)
-
-private data class PendingPhoneAuthPrompt(
-    val callbackId: String,
-    val sessionId: String,
-    val token: String,
-    val appName: String,
-    val maskedMobile: String,
-    val subLabel: String,
-    val isRealtime: Boolean,
-)
+/**
+ * 完整安全销毁单个 WebView 实例：
+ * - 注销 JSBridge 接口、清空监听与 client；
+ * - 停止加载与音视频媒体播放（仅调用该实例的 `onPause()`，不使用会冻结其他 WebView 的全局 `pauseTimers()`）；
+ * - 加载 `about:blank`、从父 ViewGroup 摘除并 `destroy()`。
+ */
+private fun teardownWebViewSafely(webView: WebView) {
+    runCatching { webView.removeJavascriptInterface("AndroidMiniProgramBridge") }
+    runCatching {
+        webView.evaluateJavascript(
+            "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();m.src='';});}catch(e){}",
+            null,
+        )
+    }
+    runCatching { webView.stopLoading() }
+    runCatching { webView.onPause() }
+    runCatching { webView.webViewClient = WebViewClient() }
+    runCatching { webView.webChromeClient = null }
+    runCatching { webView.setDownloadListener(null) }
+    runCatching { webView.loadUrl("about:blank") }
+    runCatching { webView.clearHistory() }
+    runCatching { webView.removeAllViews() }
+    runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+    runCatching { webView.destroy() }
+}

@@ -1,7 +1,12 @@
 package dev.agentwechat.litetalk.translate
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,9 +39,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.i18n.tr
 import dev.agentwechat.litetalk.pyui.PyDialog
@@ -53,6 +62,8 @@ import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PySpinner
 import dev.agentwechat.litetalk.pyui.PyTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
@@ -79,17 +90,15 @@ internal class TranslatePreferenceStore(context: Context) {
     }
 }
 
-private enum class TranslateTab { Text, Web }
+private enum class TranslateTab { Text, Ocr, Web }
 
 /**
  * 「消息翻译与 OCR」面板（iOS `MessageTranslateAndOCR.swift` 的 Android 版）。
  *
  * - 文本翻译：输入任意文本 → translate_text（target_lang 可由「翻译语言」选择，18 种语言 + 跟随系统）；
+ * - 图片 OCR：端侧离线中文/英文识别（ML Kit）+ 复制/分享 + 一键翻译；
  * - 网页翻译：url（可选）+ 每行一段 sources → web_translate_h5；
  * - 语言偏好持久化在 app_preferences_v1（xm.translate.followSystem / xm.translate.targetLang）。
- *
- * 聊天消息气泡里的翻译 / 语音转文字由 lead 用 [TranslateClient] + [MessageTranslationStore] 接，
- * 不经过本面板。iOS 的本地 Vision OCR 与本地 Speech 转写在 Android 无可用依赖，未移植。
  *
  * @param account 当前登录账号（仅作状态作用域，不写进请求：generation / account 由宿主注入）
  * @param call 宿主注入的请求入口（传入 mobile_feature 信封，返回已解包的回执信封）
@@ -110,6 +119,7 @@ internal fun TranslatePanel(
     val currentCall by rememberUpdatedState(call)
     val prefStore = remember(context) { TranslatePreferenceStore(context) }
     val systemLanguageTag = remember { Locale.getDefault().toLanguageTag() }
+    val ocrEngine = remember { MlKitChineseImageOcrEngine() }
 
     var preferences by remember(account) { mutableStateOf(prefStore.load()) }
     var tab by remember(account) { mutableStateOf(TranslateTab.Text) }
@@ -123,9 +133,37 @@ internal fun TranslatePanel(
     var webSourcesText by remember(account) { mutableStateOf("") }
     var webState by remember(account) { mutableStateOf<WebTranslateState>(WebTranslateState.Idle) }
 
+    // 端侧图片 OCR 状态
+    var selectedImageUri by remember(account) { mutableStateOf<Uri?>(null) }
+    var decodedImage by remember(account) { mutableStateOf<DecodedOcrImage?>(null) }
+    var ocrState by remember(account) { mutableStateOf<OcrTranslateUiState>(OcrTranslateUiState.Idle) }
+    var ocrJob by remember(account) { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(account) {
+        onDispose {
+            ocrJob?.cancel()
+            ocrJob = null
+            decodedImage = null
+        }
+    }
+
     fun copyToClipboard(value: String) {
         clipboard.setText(AnnotatedString(value))
         Toast.makeText(context, tr("已复制"), Toast.LENGTH_SHORT).show()
+    }
+
+    fun shareText(value: String, subject: String) {
+        if (value.isBlank()) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                setType("text/plain")
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, value)
+            }
+            context.startActivity(Intent.createChooser(intent, "分享文字"))
+        }.onFailure {
+            Toast.makeText(context, "无法打开系统分享面板", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun submitText(language: String = preferences.effectiveLanguageCode(systemLanguageTag)) {
@@ -148,6 +186,72 @@ internal fun TranslatePanel(
                     textState = TranslateClient.translateText(currentCall, request, language)
                 }
             }
+        }
+    }
+
+    fun runOcrForUri(uri: Uri?) {
+        ocrJob?.cancel()
+        if (uri == null) {
+            ocrState = OcrTranslateUiState.Error("未选择图片。")
+            return
+        }
+        selectedImageUri = uri
+        ocrState = OcrTranslateStateMachine.beginRecognition()
+        ocrJob = scope.launch {
+            try {
+                when (val loaded = OcrBitmapLoader.load(context.contentResolver, uri)) {
+                    is OcrBitmapLoadResult.Failed -> {
+                        decodedImage = null
+                        ocrState = OcrTranslateUiState.Error(loaded.message)
+                    }
+                    is OcrBitmapLoadResult.Loaded -> {
+                        decodedImage = loaded.image
+                        val result = ocrEngine.recognize(loaded.image.bitmap)
+                        ocrState = OcrTranslateStateMachine.applyRecognitionResult(result)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                throw cancelled
+            } catch (err: Exception) {
+                ocrState = OcrTranslateUiState.Error(
+                    err.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。",
+                )
+            }
+        }
+    }
+
+    fun translateOcrText(language: String = preferences.effectiveLanguageCode(systemLanguageTag)) {
+        ocrJob?.cancel()
+        val next = OcrTranslateStateMachine.beginTranslation(ocrState, language)
+        ocrState = next
+        if (next !is OcrTranslateUiState.Translating) return
+        ocrJob = scope.launch {
+            try {
+                val request = TranslateRequests.translateText(
+                    text = next.recognizedText.trim(),
+                    targetLang = language,
+                )
+                val outcome = TranslateClient.translateText(currentCall, request, language)
+                ocrState = OcrTranslateStateMachine.applyTranslationOutcome(next, language, outcome)
+            } catch (cancelled: CancellationException) {
+                ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                throw cancelled
+            } catch (_: Exception) {
+                ocrState = OcrTranslateStateMachine.applyTranslationOutcome(
+                    next,
+                    language,
+                    TranslateEntryState.Failed(tr("翻译服务暂时不可用，请稍后重试。")),
+                )
+            }
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            runOcrForUri(uri)
         }
     }
 
@@ -189,10 +293,11 @@ internal fun TranslatePanel(
         showLanguagePicker = false
         if (retranslateAfterPick) {
             retranslateAfterPick = false
-            if (tab == TranslateTab.Text) {
-                submitText(next.effectiveLanguageCode(systemLanguageTag))
-            } else {
-                submitWeb()
+            val lang = next.effectiveLanguageCode(systemLanguageTag)
+            when (tab) {
+                TranslateTab.Text -> submitText(lang)
+                TranslateTab.Ocr -> translateOcrText(lang)
+                TranslateTab.Web -> submitWeb()
             }
         }
     }
@@ -212,7 +317,7 @@ internal fun TranslatePanel(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             PySegmentedControl(
-                options = listOf(tr("文本翻译"), tr("网页翻译")),
+                options = listOf(tr("文本翻译"), "图片 OCR", tr("网页翻译")),
                 selectedIndex = tab.ordinal,
                 onSelect = { index -> tab = TranslateTab.values()[index] },
             )
@@ -252,6 +357,36 @@ internal fun TranslatePanel(
                     onCollapse = { textExpanded = false },
                     onDismiss = { textState = null },
                 )
+                TranslateTab.Ocr -> ImageOcrTranslateSection(
+                    decodedImage = decodedImage,
+                    state = ocrState,
+                    onPickImage = { imagePickerLauncher.launch("image/*") },
+                    onReRecognize = { runOcrForUri(selectedImageUri) },
+                    onCancelActive = {
+                        ocrJob?.cancel()
+                        ocrJob = null
+                        ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                    },
+                    onClear = {
+                        ocrJob?.cancel()
+                        ocrJob = null
+                        selectedImageUri = null
+                        decodedImage = null
+                        ocrState = OcrTranslateStateMachine.reset()
+                    },
+                    onEditRecognizedText = { edited ->
+                        ocrState = OcrTranslateStateMachine.updateRecognizedText(ocrState, edited)
+                    },
+                    onTranslate = { translateOcrText() },
+                    onSwitchLanguage = { openLanguagePicker(true) },
+                    onSendToTextTab = { recognized ->
+                        text = recognized
+                        tab = TranslateTab.Text
+                        submitText()
+                    },
+                    onCopy = { value -> copyToClipboard(value) },
+                    onShare = { value, subject -> shareText(value, subject) },
+                )
                 TranslateTab.Web -> WebTranslateSection(
                     url = webUrl,
                     onUrlChange = { webUrl = it },
@@ -268,7 +403,7 @@ internal fun TranslatePanel(
 
             PyNotice(
                 title = tr("功能说明"),
-                content = tr("在聊天消息的长按菜单中可使用消息翻译与语音转文字。图片文字识别与翻译未在当前版本提供。"),
+                content = "聊天消息长按菜单支持消息翻译与语音转文字；切换到「图片 OCR」可在本地离线识别图片文字并一键翻译。",
             )
             Spacer(Modifier.height(12.dp))
         }
@@ -284,6 +419,233 @@ internal fun TranslatePanel(
             onFollowSystem = { applyPreferences(preferences.followSystem()) },
             onSelect = { code -> applyPreferences(preferences.selectLanguage(code)) },
         )
+    }
+}
+
+@Composable
+private fun ImageOcrTranslateSection(
+    decodedImage: DecodedOcrImage?,
+    state: OcrTranslateUiState,
+    onPickImage: () -> Unit,
+    onReRecognize: () -> Unit,
+    onCancelActive: () -> Unit,
+    onClear: () -> Unit,
+    onEditRecognizedText: (String) -> Unit,
+    onTranslate: () -> Unit,
+    onSwitchLanguage: () -> Unit,
+    onSendToTextTab: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onShare: (String, String) -> Unit,
+) {
+    val colors = PyTheme.colors
+    val type = PyTheme.type
+    val busy = state is OcrTranslateUiState.Loading || state is OcrTranslateUiState.Translating
+
+    PySectionHeader("图片文字识别（OCR）+ 一键翻译")
+
+    PyNotice(
+        title = "本机离线识别 · 隐私保护",
+        content = "图片文字识别全程在本机端侧离线完成，不上传原图；仅在点击「一键翻译」时将识别出的文字发送至翻译服务。",
+        tone = PyNoticeTone.Info,
+    )
+
+    PyGroupedCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (decodedImage != null && !decodedImage.bitmap.isRecycled) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 220.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.groupedBackground),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = decodedImage.bitmap.asImageBitmap(),
+                        contentDescription = decodedImage.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+                    )
+                }
+                val sampleNote = if (decodedImage.inSampleSize > 1) {
+                    " · 已安全降采样 1/${decodedImage.inSampleSize}"
+                } else {
+                    ""
+                }
+                Text(
+                    text = "${decodedImage.displayName}（${decodedImage.originalWidth}×${decodedImage.originalHeight}$sampleNote）",
+                    style = type.caption,
+                    color = colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    text = "从相册或文件选择包含中英文文字的图片，自动识别并支持一键翻译。",
+                    style = type.footnote,
+                    color = colors.secondaryText,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PyPrimaryButton(
+                    text = if (decodedImage == null) "选择图片识别" else "更换图片",
+                    onClick = onPickImage,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                if (decodedImage != null) {
+                    PySecondaryButton(
+                        text = "重新识别",
+                        onClick = onReRecognize,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (decodedImage != null && !busy) {
+                PySecondaryButton(
+                    text = "清空当前图片与结果",
+                    onClick = onClear,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    when (state) {
+        OcrTranslateUiState.Idle -> Unit
+        OcrTranslateUiState.Loading -> {
+            LoadingRow(label = "正在端侧离线识别图片文字…")
+            PySecondaryButton(
+                text = "取消识别",
+                onClick = onCancelActive,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        OcrTranslateUiState.Empty -> {
+            PyNotice(
+                title = "未识别到文字",
+                content = "当前图片中未检测到清晰可读的文字内容，建议更换更清晰的图片后重试。",
+                tone = PyNoticeTone.Warning,
+            )
+            ActionRow(
+                items = listOf(
+                    "重新识别" to onReRecognize,
+                    "换一张图片" to onPickImage,
+                ),
+            )
+        }
+        is OcrTranslateUiState.Error -> {
+            PyNotice(
+                title = "识别失败",
+                content = state.message,
+                tone = PyNoticeTone.Error,
+            )
+            ActionRow(
+                items = listOf(
+                    tr("重试") to onReRecognize,
+                    "换一张图片" to onPickImage,
+                ),
+            )
+        }
+        is OcrTranslateUiState.Unavailable -> {
+            PyNotice(
+                title = "端侧 OCR 不可用",
+                content = state.reason,
+                tone = PyNoticeTone.Warning,
+            )
+        }
+        is OcrTranslateUiState.Recognized,
+        is OcrTranslateUiState.Translating,
+        is OcrTranslateUiState.Translated,
+        is OcrTranslateUiState.TranslateFailed -> {
+            val recognizedText = state.activeRecognizedText.orEmpty()
+            val engineName = state.activeEngineName.orEmpty()
+            val lineCount = state.activeLineCount
+
+            PySectionHeader("识别原文（可编辑，共 $lineCount 行）")
+            TranslateTextArea(
+                value = recognizedText,
+                onValueChange = onEditRecognizedText,
+                placeholder = "识别到的文字将显示在这里",
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = 110,
+            )
+            if (engineName.isNotBlank()) {
+                Text(
+                    text = engineName,
+                    style = type.caption,
+                    color = colors.tertiaryText,
+                )
+            }
+            ActionRow(
+                items = listOf(
+                    "复制原文" to { onCopy(recognizedText) },
+                    "分享原文" to { onShare(recognizedText, "图片文字识别结果") },
+                    "转到文本页" to { onSendToTextTab(recognizedText) },
+                ),
+            )
+            PyPrimaryButton(
+                text = if (state is OcrTranslateUiState.Translating) tr("正在翻译…") else "一键翻译识别文本",
+                onClick = onTranslate,
+                enabled = recognizedText.isNotBlank() && state !is OcrTranslateUiState.Translating,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            when (state) {
+                is OcrTranslateUiState.Translating -> {
+                    LoadingRow(label = "正在翻译为 ${TranslateLanguages.label(state.targetLang)}…")
+                    PySecondaryButton(
+                        text = "取消翻译",
+                        onClick = onCancelActive,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                is OcrTranslateUiState.Translated -> {
+                    PyGroupedCard {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Text(tr("译文"), style = type.footnote, color = colors.secondaryText)
+                            Spacer(Modifier.height(4.dp))
+                            Text(state.translatedText, style = type.body, color = colors.primaryText)
+                            if (!state.translationNote.isNullOrBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(state.translationNote, style = type.caption, color = colors.tertiaryText)
+                            }
+                        }
+                    }
+                    ActionRow(
+                        items = listOf(
+                            tr("复制译文") to { onCopy(state.translatedText) },
+                            "分享译文" to { onShare(state.translatedText, "图片翻译结果") },
+                            tr("切换语言") to onSwitchLanguage,
+                        ),
+                    )
+                }
+                is OcrTranslateUiState.TranslateFailed -> {
+                    PyNotice(
+                        title = tr("翻译失败"),
+                        content = state.errorMessage,
+                        tone = PyNoticeTone.Error,
+                    )
+                    ActionRow(
+                        items = listOf(
+                            "重试翻译" to onTranslate,
+                            tr("切换语言") to onSwitchLanguage,
+                        ),
+                    )
+                }
+                else -> Unit
+            }
+        }
     }
 }
 
@@ -536,8 +898,6 @@ private fun TranslateLanguageDialog(
     onFollowSystem: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    val colors = PyTheme.colors
-    val type = PyTheme.type
     PyDialog(
         onDismiss = onDismiss,
         title = tr("翻译语言"),

@@ -40,7 +40,8 @@ internal data class MiniProgramLaunchParams(
                 val rawExtra = referrerExtraData?.trim()
                 if (!rawExtra.isNullOrEmpty()) {
                     val parsed = runCatching { JSONObject(rawExtra) }.getOrNull()
-                    if (parsed != null) ref.put("extraData", parsed) else ref.put("extraData", rawExtra)
+                    if (parsed != null) ref.put("extraData", parsed)
+                    else ref.put("extraData", rawExtra)
                 }
                 put("referrerInfo", ref)
             }
@@ -54,6 +55,7 @@ internal data class MiniProgramDirectoryItem(
     val description: String,
     val iconUrl: String,
     val isDemo: Boolean = false,
+    val fallbackWebUrl: String? = null,
 )
 
 internal data class MiniProgramLaunchedSession(
@@ -62,6 +64,12 @@ internal data class MiniProgramLaunchedSession(
     val title: String,
     val entryPath: String,
     val version: Int,
+    /** 非空时表示加载 APK 内 `assets/miniprogram/<subdir>/` 的本地离线资产。 */
+    val localBundleSubdirectory: String? = null,
+    /** 本地离线资产入口完整 URL（https://appassets.androidplatform.net/miniprogram/...）。 */
+    val localEntryUrl: String? = null,
+    /** 显式网页版地址（绝不静默跳转）。 */
+    val explicitFallbackWebUrl: String? = null,
 )
 
 internal data class MiniProgramAssetPayload(
@@ -82,20 +90,31 @@ internal object MiniProgramRuntime {
 
     val builtInDemos: List<MiniProgramDirectoryItem> = listOf(
         MiniProgramDirectoryItem(
-            appId = "wx_demo_quiet_earth",
-            username = "gh_demo_quiet_earth@app",
-            nickname = "寂静地球",
-            description = "内置示例小程序 · 验证 WXML/WXSS 运行时与本地资源拦截",
+            appId = MiniProgramBuiltIns.silentEarth.appId,
+            username = MiniProgramBuiltIns.silentEarth.username,
+            nickname = "寂静地球 · Silent Earth",
+            description = "离线内置小程序 · 人类消失后五个前沿模型的 21 轮行为实验（中文完整版）",
             iconUrl = "",
             isDemo = true,
+            fallbackWebUrl = MiniProgramBuiltIns.silentEarth.fallbackWebUrl,
         ),
         MiniProgramDirectoryItem(
-            appId = "wx_demo_better_life",
-            username = "gh_demo_better_life@app",
-            nickname = "更好生活指南",
-            description = "内置示例小程序 · 验证页面路由、本地存储与原生桥接",
+            appId = MiniProgramBuiltIns.howToLiveBetter.appId,
+            username = MiniProgramBuiltIns.howToLiveBetter.username,
+            nickname = "更好生活指南 · HowToLiveBetter",
+            description = "离线内置小程序 · 35 节 785 条循证决策指南 · 多维度检索与生活自查",
             iconUrl = "",
             isDemo = true,
+            fallbackWebUrl = MiniProgramBuiltIns.howToLiveBetter.fallbackWebUrl,
+        ),
+        MiniProgramDirectoryItem(
+            appId = MiniProgramBuiltIns.offlineDemo.appId,
+            username = MiniProgramBuiltIns.offlineDemo.username,
+            nickname = "内置跨平台演示小程序",
+            description = "WXML / WXSS / JSBridge 本地运行时测试",
+            iconUrl = "",
+            isDemo = true,
+            fallbackWebUrl = null,
         ),
     )
 
@@ -154,7 +173,7 @@ internal object MiniProgramRuntime {
             .ifBlank { asset.optString("mime_type") }
             .ifBlank { guessMimeType(path) }
         val mime = rawMime.substringBefore(';').trim().ifBlank { "application/octet-stream" }
-        val encoding = if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json")) {
+        val encoding = if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("svg")) {
             "UTF-8"
         } else {
             ""
@@ -225,27 +244,13 @@ internal object MiniProgramRuntime {
         return out
     }
 
-    fun guessMimeType(path: String): String {
-        val lower = path.substringBefore('?').lowercase()
-        return when {
-            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
-            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
-            lower.endsWith(".css") || lower.endsWith(".wxss") -> "text/css"
-            lower.endsWith(".json") -> "application/json"
-            lower.endsWith(".svg") -> "image/svg+xml"
-            lower.endsWith(".png") -> "image/png"
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
-            lower.endsWith(".webp") -> "image/webp"
-            lower.endsWith(".gif") -> "image/gif"
-            lower.endsWith(".wasm") -> "application/wasm"
-            lower.endsWith(".woff2") -> "font/woff2"
-            else -> "application/octet-stream"
-        }
-    }
+    fun guessMimeType(path: String): String =
+        MiniProgramLocalAssetRouter.mimeTypeAndEncoding(path).first
 
     /**
-     * Injected before MiniProgram scripts execute so `window.__xmNativeBridge`
-     * routes `wx.*` API invocations back to Kotlin (native JSAPI + page stack) -> Rust `miniprogram_bridge`.
+     * Injected into MiniProgram pages so `window.__xmNativeBridge` / `window.wx.*`
+     * routes API calls cleanly to Kotlin (native UI, navigation bar, storage, device,
+     * cloud, and explicit unsupported-capability degradations) -> Rust `miniprogram_bridge`.
      */
     const val BRIDGE_BOOTSTRAP_JS: String = """
         (function() {
@@ -260,8 +265,8 @@ internal object MiniProgramRuntime {
                 delete pending[id];
                 try {
                     var parsed = JSON.parse(payloadJson || '{}');
-                    if (parsed && parsed.error) {
-                        cb.reject(parsed.error);
+                    if (parsed && (parsed.error || parsed.unsupported)) {
+                        cb.reject(parsed);
                     } else {
                         cb.resolve(parsed);
                     }
@@ -277,7 +282,7 @@ internal object MiniProgramRuntime {
                         AndroidMiniProgramBridge.invoke(id, String(method || ''), JSON.stringify(params || {}));
                     } catch (err) {
                         delete pending[id];
-                        reject(String(err));
+                        reject({ errMsg: String(err), error: String(err) });
                     }
                 });
             };
@@ -298,6 +303,14 @@ internal object MiniProgramRuntime {
                 } catch (e) {}
             };
 
+            function normalizeErr(method, err) {
+                if (err && typeof err === 'object') {
+                    if (!err.errMsg) err.errMsg = String(err.error || (method + ':fail'));
+                    return err;
+                }
+                return { errMsg: String(err || (method + ':fail')) };
+            }
+
             function callWxAsync(method, opts, extraParams) {
                 var o = opts || {};
                 var params = Object.assign({}, o, extraParams || {});
@@ -307,7 +320,7 @@ internal object MiniProgramRuntime {
                     if (typeof o.complete === 'function') o.complete(res);
                     return res;
                 }, function(err) {
-                    var errObj = { errMsg: String(err || (method + ':fail')) };
+                    var errObj = normalizeErr(method, err);
                     if (typeof o.fail === 'function') o.fail(errObj);
                     if (typeof o.complete === 'function') o.complete(errObj);
                     return Promise.reject(errObj);
@@ -332,7 +345,13 @@ internal object MiniProgramRuntime {
                 'notifyBLECharacteristicValueChange', 'getLocation', 'getNetworkType',
                 'getBatteryInfo', 'vibrateShort', 'vibrateLong', 'setKeepScreenOn',
                 'setScreenBrightness', 'getScreenBrightness', 'chooseImage', 'chooseMedia',
-                'showModal'
+                'showModal', 'showActionSheet', 'showToast', 'hideToast', 'showLoading', 'hideLoading',
+                'showPicker', 'setNavigationBarTitle', 'setNavigationBarColor',
+                'showNavigationBarLoading', 'hideNavigationBarLoading',
+                'navigateTo', 'redirectTo', 'reLaunch', 'switchTab', 'navigateBack',
+                'setStorage', 'getStorage', 'removeStorage', 'clearStorage',
+                'setClipboardData', 'getClipboardData', 'getSystemInfo',
+                'createWebGLContext', 'getWebGLContext', 'createCanvasContext3D'
             ];
             for (var i = 0; i < directMethods.length; i++) {
                 (function(m) {
@@ -341,6 +360,36 @@ internal object MiniProgramRuntime {
                     }
                 })(directMethods[i]);
             }
+
+            function unsupportedContext(ctxMethod, ops) {
+                window.__xmInvokeBridge(ctxMethod, {}).catch(function() {});
+                var proxy = { __unsupported: true, __capability: ctxMethod };
+                for (var i = 0; i < ops.length; i++) {
+                    (function(op) {
+                        proxy[op] = function(opts) {
+                            return callWxAsync(ctxMethod, opts, { operation: op });
+                        };
+                    })(ops[i]);
+                }
+                return proxy;
+            }
+
+            wxObj.createLivePusherContext = function() {
+                return unsupportedContext('createLivePusherContext', ['start', 'stop', 'pause', 'resume', 'switchCamera', 'snapshot']);
+            };
+            wxObj.createMapContext = function(mapId) {
+                return unsupportedContext('createMapContext', ['getCenterLocation', 'moveToLocation', 'translateMarker', 'includePoints', 'addMarkers']);
+            };
+            if (typeof wxObj.createCanvas !== 'function') {
+                wxObj.createCanvas = function(opts) {
+                    if (opts && String(opts.type || '').toLowerCase().indexOf('webgl') >= 0) {
+                        window.__xmInvokeBridge('createCanvas', { type: opts.type }).catch(function() {});
+                        return null;
+                    }
+                    return document.createElement('canvas');
+                };
+            }
+
             wxObj.onBluetoothDeviceFound = wxObj.onBluetoothDeviceFound || bindListener('onBluetoothDeviceFound');
             wxObj.onBLEConnectionStateChange = wxObj.onBLEConnectionStateChange || bindListener('onBLEConnectionStateChange');
             wxObj.onBLECharacteristicValueChange = wxObj.onBLECharacteristicValueChange || bindListener('onBLECharacteristicValueChange');
@@ -357,7 +406,16 @@ internal object MiniProgramRuntime {
                     set: function(o) { return callWxAsync('cloud.database.set', o, { collectionName: colName, query: st.query, data: (o && o.data) || {} }); },
                     update: function(o) { return callWxAsync('cloud.database.update', o, { collectionName: colName, query: st.query, data: (o && o.data) || {} }); },
                     remove: function(o) { return callWxAsync('cloud.database.remove', o, { collectionName: colName, query: st.query }); },
-                    count: function(o) { return callWxAsync('cloud.database.count', o, { collectionName: colName, query: st.query }); }
+                    count: function(o) { return callWxAsync('cloud.database.count', o, { collectionName: colName, query: st.query }); },
+                    watch: function(o) {
+                        var opts = o || {};
+                        window.__xmInvokeBridge('cloud.database.watch', { collectionName: colName, query: st.query })
+                            .catch(function(err) {
+                                var errObj = normalizeErr('cloud.database.watch', err);
+                                if (typeof opts.onError === 'function') opts.onError(errObj);
+                            });
+                        return { close: function() { return Promise.resolve(); } };
+                    }
                 };
             }
 

@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.native.MediaReader
+import dev.agentwechat.litetalk.native.MessageFileReader
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyDim
@@ -81,6 +82,7 @@ internal fun ConversationMediaShelfDialog(
     onOpenUrl: ((url: String, title: String?) -> Unit)?,
     onJumpToMessage: (String) -> Unit,
     onDismiss: () -> Unit,
+    readFile: (suspend (ChatRow) -> MessageFileReader.Result)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,6 +92,7 @@ internal fun ConversationMediaShelfDialog(
     var selectedTab by remember { mutableIntStateOf(0) }
     var exporting by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
+    var showBatchExport by remember { mutableStateOf(false) }
 
     val imageRows = remember(messages) {
         messages.asReversed().filter { !MessageActionRules.isRecalled(it) && it.payloadObject().optJSONObject("attachedImage") != null }
@@ -282,36 +285,15 @@ internal fun ConversationMediaShelfDialog(
 
             PyRowDivider()
 
+            val exportableCount = imageRows.size + videoRows.size + fileRows.size
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 PyPrimaryButton(
-                    text = if (exporting) "保存中…" else "存图/视频到相册",
-                    enabled = !exporting && canReadMedia && readMedia != null && (imageRows.isNotEmpty() || videoRows.isNotEmpty()),
-                    onClick = {
-                        val reader = readMedia ?: return@PyPrimaryButton
-                        scope.launch {
-                            exporting = true
-                            val targets = (imageRows + videoRows).take(20)
-                            var savedCount = 0
-                            for ((idx, row) in targets.withIndex()) {
-                                statusText = "正在保存到相册 (${idx + 1}/${targets.size})…"
-                                val ok = runCatching {
-                                    reader(row).use { result ->
-                                        when (result) {
-                                            is MediaReader.Image -> saveBitmapToGallery(context, result.bitmap, "litetalk_${row.id}.jpg")
-                                            is MediaReader.Video -> saveVideoFileToGallery(context, result.file, "litetalk_${row.id}.mp4")
-                                            is MediaReader.Voice -> false
-                                        }
-                                    }
-                                }.getOrDefault(false)
-                                if (ok) savedCount++
-                            }
-                            exporting = false
-                            statusText = "已成功保存 $savedCount/${targets.size} 项媒体到系统相册。"
-                        }
-                    },
+                    text = "批量导出 ($exportableCount)",
+                    enabled = !exporting && exportableCount > 0,
+                    onClick = { showBatchExport = true },
                     modifier = Modifier.weight(1f),
                 )
                 PySecondaryButton(
@@ -331,6 +313,17 @@ internal fun ConversationMediaShelfDialog(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+    }
+
+    if (showBatchExport) {
+        BatchMediaExportDialog(
+            threadTitle = threadTitle,
+            messages = messages,
+            readMedia = readMedia,
+            canReadMedia = canReadMedia,
+            readFile = readFile,
+            onDismiss = { showBatchExport = false },
+        )
     }
 }
 
@@ -423,65 +416,46 @@ internal fun extractMentionHistory(messages: List<ChatRow>, ownAccount: String):
 
 internal suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap, fileName: String): Boolean =
     withContext(Dispatchers.IO) {
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/LiteTalk")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return@runCatching false
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
+        val cleanups = mutableListOf<suspend () -> Unit>()
+        try {
+            val result = BatchMediaExportIo.writeImageToMediaStore(
+                context = context,
+                bitmap = bitmap,
+                fileName = fileName,
+                registerCleanup = { cleanups.add(it) },
+            )
+            if (result is BatchExportActionResult.Succeeded) {
                 true
             } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "LiteTalk",
-                ).apply { mkdirs() }
-                FileOutputStream(File(dir, fileName)).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                }
-                true
+                cleanups.asReversed().forEach { runCatching { it() } }
+                false
             }
-        }.getOrDefault(false)
+        } catch (_: Throwable) {
+            cleanups.asReversed().forEach { runCatching { it() } }
+            false
+        }
     }
 
 internal suspend fun saveVideoFileToGallery(context: Context, source: File, fileName: String): Boolean =
     withContext(Dispatchers.IO) {
-        runCatching {
-            if (!source.isFile) return@runCatching false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LiteTalk")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return@runCatching false
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    source.inputStream().use { input -> input.copyTo(out) }
-                }
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
+        val cleanups = mutableListOf<suspend () -> Unit>()
+        try {
+            val result = BatchMediaExportIo.writeVideoToMediaStore(
+                context = context,
+                source = source,
+                fileName = fileName,
+                registerCleanup = { cleanups.add(it) },
+            )
+            if (result is BatchExportActionResult.Succeeded) {
                 true
             } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "LiteTalk",
-                ).apply { mkdirs() }
-                source.copyTo(File(dir, fileName), overwrite = true)
-                true
+                cleanups.asReversed().forEach { runCatching { it() } }
+                false
             }
-        }.getOrDefault(false)
+        } catch (_: Throwable) {
+            cleanups.asReversed().forEach { runCatching { it() } }
+            false
+        }
     }
 
 private fun formatShelfTimestamp(timestamp: Long): String {

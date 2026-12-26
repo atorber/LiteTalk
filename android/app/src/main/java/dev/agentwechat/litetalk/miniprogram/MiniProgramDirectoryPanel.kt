@@ -206,8 +206,8 @@ private fun searchLaunchTarget(item: MiniProgramSearchItem, account: String): Mi
 /**
  * 内置条目 → 启动目标。
  *
- * 只有离线演示包（`is_built_in_demo`）由 Rust 本地生成、可以真的启动；其余内置条目在
- * Android 上没有本地包（iOS 是 App 内置包），只用它们的网页版地址。
+ * 离线演示包（`is_built_in_demo`）由 Rust 本地生成；打包进 APK `assets/miniprogram/` 的
+ * 内置小程序（寂静地球 / 更好生活指南）同样支持离线本地加载，网页版仅作为显式降级入口。
  */
 private fun builtInLaunchTarget(app: MiniProgramBuiltInApp, account: String): MiniProgramLaunchTarget {
     val (title, subtitle) = miniProgramBuiltInLabel(app)
@@ -222,7 +222,7 @@ private fun builtInLaunchTarget(app: MiniProgramBuiltInApp, account: String): Mi
         title = title,
         subtitle = subtitle,
         context = context,
-        launchable = app.isDemo,
+        launchable = app.isDemo || app.hasLocalBundle,
     )
 }
 
@@ -641,7 +641,7 @@ private fun MiniProgramLaunchDialog(
                 !target.launchable -> {
                     PyNotice(
                         title = tr("仅提供网页版"),
-                        content = tr("该内置小程序在 Android 上没有本地包，请打开网页版。"),
+                        content = "该条目未包含本地离线包，可直接打开网页版。",
                         tone = PyNoticeTone.Info,
                     )
                 }
