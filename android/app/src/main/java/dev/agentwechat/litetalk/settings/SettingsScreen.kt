@@ -90,6 +90,7 @@ internal fun SettingsScreen(
     var accountsPage by rememberSaveable { mutableStateOf(false) }
     var connectionPage by rememberSaveable { mutableStateOf(false) }
     var ringBackPage by rememberSaveable { mutableStateOf(false) }
+    var hearingAidPage by rememberSaveable { mutableStateOf(false) }
     var savedCount by remember { mutableStateOf<Int?>(null) }
     var autoDownloadAccount by remember { mutableStateOf<String?>(null) }
     var autoDownloadBytes by remember { mutableStateOf(0L) }
@@ -116,6 +117,13 @@ internal fun SettingsScreen(
         RingBackSettingsScreen(
             callFeature = callFeature,
             onBack = { ringBackPage = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (hearingAidPage) {
+        HearingAidAssistantScreen(
+            onBack = { hearingAidPage = false },
             modifier = modifier,
         )
         return
@@ -353,7 +361,7 @@ internal fun SettingsScreen(
                 onNotice = { notice = it },
             )
             if (callFeature != null) {
-                SettingsSection("通话与来电铃声", footer = "搜索、试听并设置微信来电铃声；拨出通话自动播放柔和回铃音，并接入 Android Telecom 系统通话管理。") {
+                SettingsSection("通话与来电铃声", footer = "搜索、试听并设置微信来电铃声；拨出通话自动播放柔和回铃音，并接入 Android Telecom 系统通话管理与视频画中画。") {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -366,6 +374,20 @@ internal fun SettingsScreen(
                         Text("微信来电铃声（RingBack）", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
                         Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
                     }
+                }
+            }
+            SettingsSection("无障碍与关怀辅助", footer = "提供实时语音转大字字幕、耳机人声增益放大与文字语音播报，辅助听障与长辈沟通。") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { hearingAidPage = true }
+                        .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(PyIcons.speaker, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("无障碍 · 听障助听模式", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
+                    Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
                 }
             }
             if (autoAccount != null) {

@@ -379,8 +379,23 @@ internal class PiliPlusApi(
         }
     }
 
-    suspend fun fetchDanmaku(cid: Long): List<BiliDanmakuItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchDanmaku(
+        cid: Long,
+        aid: Long = 0L,
+        durationSec: Int = 0,
+    ): List<BiliDanmakuItem> = withContext(Dispatchers.IO) {
         if (cid <= 0L) return@withContext emptyList()
+        val protoItems = runCatching {
+            PiliProtobufDanmaku.fetchSegmentedDanmaku(
+                cid = cid,
+                aid = aid,
+                durationSec = durationSec,
+                cookieHeader = cookieHeader,
+                userAgent = USER_AGENT,
+            )
+        }.getOrDefault(emptyList())
+        if (protoItems.isNotEmpty()) return@withContext protoItems
+
         val conn = openConnection("https://comment.bilibili.com/$cid.xml")
         try {
             val rawStream = conn.inputStream

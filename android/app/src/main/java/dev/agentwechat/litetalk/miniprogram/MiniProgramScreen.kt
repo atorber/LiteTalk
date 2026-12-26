@@ -12,8 +12,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.graphics.Color
 import org.json.JSONArray
+import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -468,6 +471,90 @@ internal fun MiniProgramHostScreen(
     var toastText by remember(params) { mutableStateOf<String?>(null) }
     var phoneAuthPrompt by remember(params) { mutableStateOf<PendingPhoneAuthPrompt?>(null) }
     var phoneAuthSubmitting by remember(params) { mutableStateOf(false) }
+    var modalPrompt by remember(params) { mutableStateOf<PendingModalPrompt?>(null) }
+    var pendingMediaCallbackId by remember(params) { mutableStateOf<String?>(null) }
+
+    fun resolveJsCallback(callbackId: String, payload: JSONObject) {
+        val quotedPayload = JSONObject.quote(payload.toString())
+        val quotedId = JSONObject.quote(callbackId)
+        webViewRef?.post {
+            webViewRef?.evaluateJavascript(
+                "window.__xmBridgeResolve && window.__xmBridgeResolve($quotedId, $quotedPayload);",
+                null,
+            )
+        }
+    }
+
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val cbId = pendingMediaCallbackId ?: return@rememberLauncherForActivityResult
+        pendingMediaCallbackId = null
+        scope.launch(Dispatchers.IO) {
+            if (uris.isEmpty()) {
+                resolveJsCallback(cbId, JSONObject().put("error", "chooseMedia:fail cancel"))
+                return@launch
+            }
+            val mediaDir = File(context.cacheDir, "mp_media").apply { mkdirs() }
+            val paths = JSONArray()
+            val filesArr = JSONArray()
+            uris.take(9).forEachIndexed { idx, uri ->
+                val mime = context.contentResolver.getType(uri).orEmpty()
+                val ext = when {
+                    mime.contains("video") -> "mp4"
+                    mime.contains("png") -> "png"
+                    else -> "jpg"
+                }
+                val dst = File(mediaDir, "pick_${System.currentTimeMillis()}_$idx.$ext")
+                val copied = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        dst.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                    dst.exists() && dst.length() > 0L
+                }.getOrDefault(false)
+                if (copied) {
+                    paths.put(dst.absolutePath)
+                    filesArr.put(
+                        JSONObject()
+                            .put("tempFilePath", dst.absolutePath)
+                            .put("size", dst.length())
+                            .put("fileType", if (mime.contains("video")) "video" else "image"),
+                    )
+                }
+            }
+            resolveJsCallback(
+                cbId,
+                JSONObject()
+                    .put("tempFilePaths", paths)
+                    .put("tempFiles", filesArr)
+                    .put("type", "mix")
+                    .put("errMsg", "chooseMedia:ok"),
+            )
+        }
+    }
+
+    val bleBridge = remember(context, params) {
+        MiniProgramBleBridge(context) { eventName, payload ->
+            val qName = JSONObject.quote(eventName)
+            val qPayload = JSONObject.quote(payload.toString())
+            webViewRef?.post {
+                webViewRef?.evaluateJavascript(
+                    "window.__xmDispatchEvent && window.__xmDispatchEvent($qName, $qPayload);",
+                    null,
+                )
+            }
+        }
+    }
+
+    val cloudAdapter = remember(session?.sessionId, session?.appId) {
+        session?.let { active ->
+            MiniProgramWeChatCloud(
+                appId = active.appId,
+                sessionId = active.sessionId,
+                invokeOperateWxData = forwardedCall,
+            )
+        }
+    }
 
     val cacheDir = remember(context) { MiniProgramRuntime.cacheDirPath(context) }
     val mpStoragePrefs = remember(context, params.appId) {
@@ -544,6 +631,7 @@ internal fun MiniProgramHostScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            bleBridge.teardown()
             webViewRef?.destroy()
             webViewRef = null
         }
@@ -854,7 +942,64 @@ internal fun MiniProgramHostScreen(
                                                 }
                                                 prepReply
                                             }
-                                            else -> null
+                                            "getLocation" -> MiniProgramDeviceApis.getLocation(ctx)
+                                            "getNetworkType" -> MiniProgramDeviceApis.getNetworkType(ctx)
+                                            "getBatteryInfo", "getBatteryInfoSync" -> MiniProgramDeviceApis.getBatteryInfo(ctx)
+                                            "vibrateShort" -> MiniProgramDeviceApis.vibrate(
+                                                ctx,
+                                                isLong = false,
+                                                intensity = parsedParams.optString("type", "medium"),
+                                            )
+                                            "vibrateLong" -> MiniProgramDeviceApis.vibrate(ctx, isLong = true)
+                                            "setKeepScreenOn" -> MiniProgramDeviceApis.setKeepScreenOn(
+                                                ctx,
+                                                parsedParams.optBoolean("keepScreenOn", false),
+                                            )
+                                            "setScreenBrightness" -> MiniProgramDeviceApis.setScreenBrightness(
+                                                ctx,
+                                                parsedParams.optDouble("value", 0.5).toFloat(),
+                                            )
+                                            "getScreenBrightness" -> MiniProgramDeviceApis.getScreenBrightness(ctx)
+                                            "chooseImage", "chooseMedia" -> {
+                                                val mediaTypes = parsedParams.optJSONArray("mediaType")
+                                                val wantsVideo = mediaTypes != null && (0 until mediaTypes.length()).any {
+                                                    mediaTypes.optString(it).equals("video", ignoreCase = true)
+                                                }
+                                                val mimes = if (wantsVideo) arrayOf("image/*", "video/*") else arrayOf("image/*")
+                                                post {
+                                                    pendingMediaCallbackId = callbackId
+                                                    runCatching { mediaPickerLauncher.launch(mimes) }.onFailure { err ->
+                                                        pendingMediaCallbackId = null
+                                                        resolveJsCallback(
+                                                            callbackId,
+                                                            JSONObject().put("error", "$method:fail ${err.message}"),
+                                                        )
+                                                    }
+                                                }
+                                                return@launch
+                                            }
+                                            "showModal" -> {
+                                                post {
+                                                    modalPrompt = PendingModalPrompt(
+                                                        callbackId = callbackId,
+                                                        title = parsedParams.optString("title").ifBlank { "提示" },
+                                                        content = parsedParams.optString("content"),
+                                                        confirmText = parsedParams.optString("confirmText").ifBlank { "确定" },
+                                                        cancelText = parsedParams.optString("cancelText").ifBlank { "取消" },
+                                                        showCancel = parsedParams.optBoolean("showCancel", true),
+                                                    )
+                                                }
+                                                return@launch
+                                            }
+                                            else -> {
+                                                when {
+                                                    method.startsWith("cloud.") || method == "callFunction" || method.startsWith("cloudDb") -> {
+                                                        cloudAdapter?.handleMethod(method, parsedParams)
+                                                            ?: JSONObject().put("error", "$method:fail cloud adapter unavailable")
+                                                    }
+                                                    else -> bleBridge.handle(method, parsedParams)
+                                                }
+                                            }
                                         }
 
                                         val reply = localHandled ?: runCatching {
@@ -1054,7 +1199,62 @@ internal fun MiniProgramHostScreen(
             }
         }
     }
+
+    modalPrompt?.let { modal ->
+        PyDialog(
+            title = modal.title,
+            onDismiss = {
+                modalPrompt = null
+                resolveJsCallback(
+                    modal.callbackId,
+                    JSONObject().put("confirm", false).put("cancel", true).put("errMsg", "showModal:ok"),
+                )
+            },
+            size = PyDialogSize.Sm,
+            actions = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    PyPrimaryButton(
+                        text = modal.confirmText,
+                        onClick = {
+                            modalPrompt = null
+                            resolveJsCallback(
+                                modal.callbackId,
+                                JSONObject().put("confirm", true).put("cancel", false).put("errMsg", "showModal:ok"),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (modal.showCancel) {
+                        PySecondaryButton(
+                            text = modal.cancelText,
+                            onClick = {
+                                modalPrompt = null
+                                resolveJsCallback(
+                                    modal.callbackId,
+                                    JSONObject().put("confirm", false).put("cancel", true).put("errMsg", "showModal:ok"),
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+        ) {
+            if (modal.content.isNotBlank()) {
+                Text(modal.content, style = type.body, color = colors.primaryText)
+            }
+        }
+    }
 }
+
+private data class PendingModalPrompt(
+    val callbackId: String,
+    val title: String,
+    val content: String,
+    val confirmText: String,
+    val cancelText: String,
+    val showCancel: Boolean,
+)
 
 private data class PendingPhoneAuthPrompt(
     val callbackId: String,

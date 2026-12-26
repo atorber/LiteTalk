@@ -40,7 +40,8 @@ internal class PiliOfflineCacheStore(
     context: Context,
     accountId: String,
 ) {
-    private val cacheDir = File(context.applicationContext.filesDir, "pili_offline_cache/acct_${accountId.hashCode()}").apply {
+    private val appContext = context.applicationContext
+    private val cacheDir = File(appContext.filesDir, "pili_offline_cache/acct_${accountId.hashCode()}").apply {
         mkdirs()
     }
     private val indexFile = File(cacheDir, "index.json")
@@ -130,6 +131,7 @@ internal class PiliOfflineCacheStore(
 
                 var downloaded = startOffset
                 var lastEmit = 0L
+                PiliDownloadService.reportProgress(appContext, item.title, 0, "正在连接并准备 Range 续传…")
 
                 FileOutputStream(partFile, isResume).use { fos ->
                     conn.inputStream.use { input ->
@@ -150,6 +152,7 @@ internal class PiliOfflineCacheStore(
                                 )
                                 upsertEntry(paused)
                                 onProgress(paused)
+                                PiliDownloadService.stop(appContext)
                                 return@runCatching paused
                             }
                             val n = input.read(buf)
@@ -173,6 +176,11 @@ internal class PiliOfflineCacheStore(
                                 )
                                 upsertEntry(entry)
                                 onProgress(entry)
+                                PiliDownloadService.reportProgress(
+                                    appContext,
+                                    item.title,
+                                    (entry.progress * 100).toInt(),
+                                )
                             }
                         }
                     }
@@ -197,12 +205,14 @@ internal class PiliOfflineCacheStore(
                 )
                 upsertEntry(completed)
                 onProgress(completed)
+                PiliDownloadService.reportCompleted(appContext, item.title)
                 completed
             } finally {
                 conn.disconnect()
                 cancelFlags.remove(item.bvid)
             }
         }.onFailure {
+            PiliDownloadService.stop(appContext)
             val failed = PiliOfflineEntry(
                 bvid = item.bvid,
                 cid = item.cid,

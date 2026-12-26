@@ -235,6 +235,7 @@ internal object MiniProgramRuntime {
             if (window.__xmMiniProgramBridgeInstalled) return;
             window.__xmMiniProgramBridgeInstalled = true;
             var pending = {};
+            var listeners = {};
             var seq = 1;
             window.__xmBridgeResolve = function(id, payloadJson) {
                 var cb = pending[id];
@@ -263,10 +264,97 @@ internal object MiniProgramRuntime {
                     }
                 });
             };
+            window.__xmDispatchEvent = function(eventName, payloadJson) {
+                var data = {};
+                try { data = JSON.parse(payloadJson || '{}'); } catch (e) {}
+                var list = listeners[eventName] || [];
+                for (var i = 0; i < list.length; i++) {
+                    try { list[i](data); } catch (e) {}
+                }
+                try {
+                    window.dispatchEvent(new CustomEvent('xm:' + eventName, { detail: data }));
+                } catch (e) {}
+            };
             window.__xmOnRouteChange = function(route, depth) {
                 try {
                     window.dispatchEvent(new CustomEvent('xm:route', { detail: { route: route, depth: depth } }));
                 } catch (e) {}
+            };
+
+            function callWxAsync(method, opts, extraParams) {
+                var o = opts || {};
+                var params = Object.assign({}, o, extraParams || {});
+                delete params.success; delete params.fail; delete params.complete;
+                return window.__xmInvokeBridge(method, params).then(function(res) {
+                    if (typeof o.success === 'function') o.success(res);
+                    if (typeof o.complete === 'function') o.complete(res);
+                    return res;
+                }, function(err) {
+                    var errObj = { errMsg: String(err || (method + ':fail')) };
+                    if (typeof o.fail === 'function') o.fail(errObj);
+                    if (typeof o.complete === 'function') o.complete(errObj);
+                    return Promise.reject(errObj);
+                });
+            }
+
+            function bindListener(eventName) {
+                return function(fn) {
+                    if (typeof fn !== 'function') return;
+                    if (!listeners[eventName]) listeners[eventName] = [];
+                    listeners[eventName].push(fn);
+                };
+            }
+
+            window.wx = window.wx || {};
+            var wxObj = window.wx;
+            var directMethods = [
+                'openBluetoothAdapter', 'closeBluetoothAdapter', 'getBluetoothAdapterState',
+                'startBluetoothDevicesDiscovery', 'stopBluetoothDevicesDiscovery', 'getBluetoothDevices',
+                'createBLEConnection', 'closeBLEConnection', 'getBLEDeviceServices',
+                'getBLEDeviceCharacteristics', 'readBLECharacteristicValue', 'writeBLECharacteristicValue',
+                'notifyBLECharacteristicValueChange', 'getLocation', 'getNetworkType',
+                'getBatteryInfo', 'vibrateShort', 'vibrateLong', 'setKeepScreenOn',
+                'setScreenBrightness', 'getScreenBrightness', 'chooseImage', 'chooseMedia',
+                'showModal'
+            ];
+            for (var i = 0; i < directMethods.length; i++) {
+                (function(m) {
+                    if (typeof wxObj[m] !== 'function') {
+                        wxObj[m] = function(opts) { return callWxAsync(m, opts); };
+                    }
+                })(directMethods[i]);
+            }
+            wxObj.onBluetoothDeviceFound = wxObj.onBluetoothDeviceFound || bindListener('onBluetoothDeviceFound');
+            wxObj.onBLEConnectionStateChange = wxObj.onBLEConnectionStateChange || bindListener('onBLEConnectionStateChange');
+            wxObj.onBLECharacteristicValueChange = wxObj.onBLECharacteristicValueChange || bindListener('onBLECharacteristicValueChange');
+
+            function makeCollection(colName, state) {
+                var st = Object.assign({ query: {}, limit: 20, offset: 0 }, state || {});
+                return {
+                    where: function(q) { return makeCollection(colName, Object.assign({}, st, { query: q || {} })); },
+                    limit: function(n) { return makeCollection(colName, Object.assign({}, st, { limit: n })); },
+                    skip: function(n) { return makeCollection(colName, Object.assign({}, st, { offset: n })); },
+                    doc: function(id) { return makeCollection(colName, Object.assign({}, st, { query: { _id: id } })); },
+                    get: function(o) { return callWxAsync('cloud.database.get', o, { collectionName: colName, query: st.query, limit: st.limit, offset: st.offset }); },
+                    add: function(o) { return callWxAsync('cloud.database.add', o, { collectionName: colName, data: (o && o.data) || {} }); },
+                    set: function(o) { return callWxAsync('cloud.database.set', o, { collectionName: colName, query: st.query, data: (o && o.data) || {} }); },
+                    update: function(o) { return callWxAsync('cloud.database.update', o, { collectionName: colName, query: st.query, data: (o && o.data) || {} }); },
+                    remove: function(o) { return callWxAsync('cloud.database.remove', o, { collectionName: colName, query: st.query }); },
+                    count: function(o) { return callWxAsync('cloud.database.count', o, { collectionName: colName, query: st.query }); }
+                };
+            }
+
+            wxObj.cloud = {
+                DYNAMIC_CURRENT_ENV: 'DYNAMIC_CURRENT_ENV',
+                init: function(o) { return callWxAsync('cloud.init', o); },
+                callFunction: function(o) { return callWxAsync('cloud.callFunction', o); },
+                getTempFileURL: function(o) { return callWxAsync('cloud.getTempFileURL', o); },
+                deleteFile: function(o) { return callWxAsync('cloud.deleteFile', o); },
+                database: function(cfg) {
+                    return {
+                        collection: function(name) { return makeCollection(name, { env: cfg && cfg.env }); }
+                    };
+                }
             };
         })();
     """

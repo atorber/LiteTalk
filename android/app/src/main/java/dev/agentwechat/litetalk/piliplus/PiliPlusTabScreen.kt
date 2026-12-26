@@ -1003,7 +1003,7 @@ private fun PiliVideoDetailScreen(
         val cid = full.cid
         if (cid > 0L) {
             streamUrl = runCatching { api.fetchPlayableMp4Url(full.bvid, cid) }.getOrNull()
-            danmaku = runCatching { api.fetchDanmaku(cid) }.getOrDefault(emptyList())
+            danmaku = runCatching { api.fetchDanmaku(cid, full.aid, full.durationSec) }.getOrDefault(emptyList())
         }
         if (full.aid > 0L) {
             comments = runCatching { api.fetchComments(full.aid) }.getOrDefault(emptyList())
