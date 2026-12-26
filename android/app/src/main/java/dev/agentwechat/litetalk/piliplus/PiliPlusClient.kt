@@ -297,6 +297,30 @@ internal class PiliPlusClient(
         return PiliParsers.parseSearchUserList(data)
     }
 
+    /** 直播间搜索，对应 iOS `searchLiveRooms`。 */
+    suspend fun searchLiveRooms(keyword: String, page: Int): List<PiliLiveRoomItem> {
+        val data = getData(PiliEndpoints.SEARCH_TYPE, PiliEndpoints.searchLiveQuery(keyword, page), wbi = true)
+        return PiliParsers.parseSearchLiveList(data)
+    }
+
+    /** 番剧 / PGC 搜索，对应 iOS `searchBangumi`。 */
+    suspend fun searchBangumi(keyword: String, page: Int): List<PiliBangumiItem> {
+        val data = getData(PiliEndpoints.SEARCH_TYPE, PiliEndpoints.searchBangumiQuery(keyword, page), wbi = true)
+        return PiliParsers.parseSearchBangumiList(data)
+    }
+
+    /** 专栏搜索，对应 iOS `searchArticles`。 */
+    suspend fun searchArticles(keyword: String, page: Int): List<PiliArticleItem> {
+        val data = getData(PiliEndpoints.SEARCH_TYPE, PiliEndpoints.searchArticleQuery(keyword, page), wbi = true)
+        return PiliParsers.parseSearchArticleList(data)
+    }
+
+    /** 综合搜索，对应 iOS `searchAllMixed`。 */
+    suspend fun searchAllMixed(keyword: String, page: Int): PiliSearchAllResult {
+        val data = getData(PiliEndpoints.SEARCH_ALL, PiliEndpoints.searchAllQuery(keyword, page), wbi = true)
+        return PiliParsers.parseSearchAll(data)
+    }
+
     // ---------- 视频详情 ----------
 
     /** 视频详情，对应 iOS `fetchVideoDetail`（不含点赞/投币/收藏状态查询）。 */
@@ -320,6 +344,21 @@ internal class PiliPlusClient(
         val fallbackData = getData(PiliEndpoints.PLAY_URL, fallbackQuery, wbi = false)
         return PiliParsers.parsePlayStream(fallbackData, qn)
             ?: throw PiliApiException(PiliErrorKind.NoPlayableStream)
+    }
+
+    /**
+     * 播放地址（DASH + durl），供 Media3 选流：请求 `fnval=17`（durl | DASH），
+     * 优先 WBI 接口，失败后用非 WBI 兜底。返回 null 表示两路都没解析出可播放流。
+     */
+    suspend fun fetchPlayUrlInfo(bvid: String, aid: Long, cid: Long, qn: Int = 80): PiliPlayUrlInfo? {
+        val primaryQuery = PiliEndpoints.playStreamDashQuery(bvid, aid, cid, qn)
+        runCatching {
+            val data = getData(PiliEndpoints.PLAY_URL_WBI, primaryQuery, wbi = true)
+            PiliPlayUrl.parse(data, qn)?.let { return it }
+        }
+        val fallbackQuery = PiliEndpoints.playStreamDashFallbackQuery(bvid, aid, cid, qn)
+        val fallbackData = getData(PiliEndpoints.PLAY_URL, fallbackQuery, wbi = false)
+        return PiliPlayUrl.parse(fallbackData, qn)
     }
 
     /**

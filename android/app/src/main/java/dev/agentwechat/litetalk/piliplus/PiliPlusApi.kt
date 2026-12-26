@@ -179,6 +179,18 @@ internal class PiliPlusApi(
         prefs.edit().remove(KEY_COOKIE).apply()
     }
 
+    /** 播放器 / 弹幕设置（手势、倍速、弹幕过滤、省流等），整合到本地偏好存储。 */
+    fun readPlayerSettings(): PiliPlayerSettings =
+        PiliSettingsCodec.fromMap(prefs.all.mapValues { it.value.toString() })
+
+    fun savePlayerSettings(settings: PiliPlayerSettings) {
+        val editor = prefs.edit()
+        for ((key, value) in PiliSettingsCodec.toMap(settings)) {
+            editor.putString(key, value)
+        }
+        editor.apply()
+    }
+
     suspend fun fetchPopular(page: Int = 1): List<BiliVideoItem> = withContext(Dispatchers.IO) {
         val json = getJson("https://api.bilibili.com/x/web-interface/popular?pn=$page&ps=20")
         val list = json.optJSONObject("data")?.optJSONArray("list") ?: return@withContext emptyList()
@@ -279,6 +291,86 @@ internal class PiliPlusApi(
         }
     }
 
+    /** 直播间搜索（返回 bvid=`live_<roomid>` 的条目，供既有路由直接打开直播间）。 */
+    suspend fun searchLiveRooms(keyword: String): List<BiliVideoItem> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(keyword, "UTF-8")
+        val json = getJson("https://api.bilibili.com/x/web-interface/search/type?search_type=live_room&keyword=$encoded&page=1")
+        val result = json.optJSONObject("data")?.optJSONArray("result") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until result.length()) {
+                val obj = result.optJSONObject(i) ?: continue
+                val roomId = obj.optLong("roomid", 0L)
+                if (roomId <= 0L) continue
+                add(
+                    BiliVideoItem(
+                        bvid = "live_$roomId",
+                        aid = roomId,
+                        cid = roomId,
+                        title = stripHtmlTags(obj.optString("title")).ifBlank { "直播间 $roomId" },
+                        author = obj.optString("uname"),
+                        coverUrl = normalizeCoverUrl(obj.optString("cover")),
+                        durationSec = 0,
+                        viewCount = obj.optLong("online", 0L),
+                        danmakuCount = 0L,
+                        description = obj.optString("cate_name"),
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 番剧 / PGC 搜索（返回 bvid=`pgc_<season_id>` 的条目，点击落到网页播放）。 */
+    suspend fun searchBangumi(keyword: String): List<BiliVideoItem> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(keyword, "UTF-8")
+        val json = getJson("https://api.bilibili.com/x/web-interface/search/type?search_type=media_bangumi&keyword=$encoded&page=1")
+        val result = json.optJSONObject("data")?.optJSONArray("result") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until result.length()) {
+                val obj = result.optJSONObject(i) ?: continue
+                val seasonId = obj.optLong("season_id", 0L)
+                if (seasonId <= 0L) continue
+                add(
+                    BiliVideoItem(
+                        bvid = "pgc_$seasonId",
+                        aid = seasonId,
+                        cid = seasonId,
+                        title = stripHtmlTags(obj.optString("title")),
+                        author = obj.optString("season_type_name"),
+                        coverUrl = normalizeCoverUrl(obj.optString("cover")),
+                        durationSec = 0,
+                        viewCount = 0L,
+                        danmakuCount = 0L,
+                        description = obj.optString("index_show"),
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 专栏搜索。 */
+    suspend fun searchArticles(keyword: String): List<BiliArticleSummary> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(keyword, "UTF-8")
+        val json = getJson("https://api.bilibili.com/x/web-interface/search/type?search_type=article&keyword=$encoded&page=1")
+        val result = json.optJSONObject("data")?.optJSONArray("result") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until result.length()) {
+                val obj = result.optJSONObject(i) ?: continue
+                val cvId = obj.optLong("id", 0L)
+                if (cvId <= 0L) continue
+                add(
+                    BiliArticleSummary(
+                        cvId = cvId,
+                        title = stripHtmlTags(obj.optString("title")),
+                        author = obj.optString("author"),
+                        summary = stripHtmlTags(obj.optString("desc")),
+                        views = obj.optLong("view", 0L),
+                        likes = obj.optLong("like", 0L),
+                    ),
+                )
+            }
+        }
+    }
+
     suspend fun fetchVideoDetail(bvid: String): BiliVideoItem? = withContext(Dispatchers.IO) {
         if (bvid.isBlank() || bvid.startsWith("live_")) return@withContext null
         val json = getJson("https://api.bilibili.com/x/web-interface/view?bvid=$bvid")
@@ -317,6 +409,35 @@ internal class PiliPlusApi(
             return@withContext durl.optJSONObject(0)?.optString("url")?.takeIf { it.isNotBlank() }
         }
         null
+    }
+
+    /** 供 Media3 播放的请求头（Referer / UA / Cookie）。 */
+    fun playHeaders(): Map<String, String> = buildMap {
+        put("Referer", "https://www.bilibili.com/")
+        put("User-Agent", USER_AGENT)
+        val cookie = cookieHeader
+        if (cookie.isNotBlank()) put("Cookie", cookie)
+    }
+
+    /** DASH + durl 播放信息（fnval=17），供 Media3 选流；取不到返回 null。 */
+    suspend fun fetchPlayUrlInfo(bvid: String, cid: Long, qn: Int = 64): PiliPlayUrlInfo? = withContext(Dispatchers.IO) {
+        if (bvid.isBlank() || cid <= 0L) return@withContext null
+        val query = mapOf(
+            "bvid" to bvid,
+            "cid" to cid.toString(),
+            "qn" to qn.toString(),
+            "fnval" to "17",
+            "fnver" to "0",
+            "fourk" to "1",
+        )
+        val signed = signWbiParams(query)
+        val primary = runCatching { getJson("https://api.bilibili.com/x/player/wbi/playurl?$signed") }.getOrNull()
+        primary?.optJSONObject("data")?.let { data ->
+            PiliPlayUrl.parse(data, qn)?.let { return@withContext it }
+        }
+        val fbUrl = "https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=$qn&fnval=17&fnver=0&fourk=1&platform=html5&high_quality=1"
+        val fallback = runCatching { getJson(fbUrl) }.getOrNull()
+        fallback?.optJSONObject("data")?.let { PiliPlayUrl.parse(it, qn) }
     }
 
     suspend fun fetchDynamicFeed(): List<BiliDynamicItem> = withContext(Dispatchers.IO) {

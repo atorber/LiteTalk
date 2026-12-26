@@ -481,6 +481,120 @@ internal object PiliParsers {
         }
         return out
     }
+
+    // ---------- 搜索分类（直播 / 番剧 / 专栏 / 综合） ----------
+
+    /** 直播间搜索条目，对应 iOS `searchLiveRooms` 的解析部分。 */
+    fun parseSearchLive(item: org.json.JSONObject): PiliLiveRoomItem? {
+        val roomid = optLong(item, "roomid")
+        if (roomid <= 0L) return null
+        return PiliLiveRoomItem(
+            roomid = roomid,
+            uid = optLong(item, "uid"),
+            title = PiliFormat.stripHTMLTags(item.optString("title", "")),
+            uname = item.optString("uname", ""),
+            face = PiliFormat.httpsURL(item.optString("uface", "")),
+            coverURL = PiliFormat.httpsURL(item.optString("cover", "")),
+            areaName = item.optString("cate_name", ""),
+            parentAreaName = "",
+            online = optLong(item, "online"),
+        )
+    }
+
+    /** 直播间搜索列表快捷解析。 */
+    fun parseSearchLiveList(data: org.json.JSONObject): List<PiliLiveRoomItem> {
+        val result = data.optJSONArray("result") ?: return emptyList()
+        val out = mutableListOf<PiliLiveRoomItem>()
+        for (i in 0 until result.length()) {
+            parseSearchLive(result.optJSONObject(i) ?: continue)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /** 番剧 / PGC 搜索条目，对应 iOS `searchBangumi` 的解析部分。 */
+    fun parseSearchBangumi(item: org.json.JSONObject): PiliBangumiItem? {
+        val sid = optLong(item, "season_id")
+        if (sid <= 0L) return null
+        val mediaScore = item.optJSONObject("media_score")
+        val score = mediaScore?.opt("score")?.toString()?.takeIf { it != "null" }.orEmpty()
+        return PiliBangumiItem(
+            seasonId = sid,
+            title = PiliFormat.stripHTMLTags(item.optString("title", "")),
+            coverURL = PiliFormat.httpsURL(item.optString("cover", "")),
+            badge = item.optString("season_type_name", ""),
+            newEpDesc = item.optString("index_show", ""),
+            score = score,
+            viewCount = 0L,
+            firstAid = 0L,
+            firstBvid = "",
+            firstCid = 0L,
+        )
+    }
+
+    /** 番剧搜索列表快捷解析。 */
+    fun parseSearchBangumiList(data: org.json.JSONObject): List<PiliBangumiItem> {
+        val result = data.optJSONArray("result") ?: return emptyList()
+        val out = mutableListOf<PiliBangumiItem>()
+        for (i in 0 until result.length()) {
+            parseSearchBangumi(result.optJSONObject(i) ?: continue)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /** 专栏搜索条目，对应 iOS `searchArticles` 的解析部分。 */
+    fun parseSearchArticle(item: org.json.JSONObject): PiliArticleItem? {
+        val cvId = item.optLong("id", 0L)
+        if (cvId <= 0L) return null
+        val images = item.optJSONArray("image_urls")
+        val cover = images?.optString(0, "") ?: ""
+        return PiliArticleItem(
+            cvId = cvId,
+            title = PiliFormat.stripHTMLTags(item.optString("title", "")),
+            summary = PiliFormat.stripHTMLTags(item.optString("desc", "")),
+            coverURL = PiliFormat.httpsURL(cover),
+            authorName = item.optString("author", ""),
+            viewCount = optLong(item, "view"),
+            likeCount = optLong(item, "like"),
+        )
+    }
+
+    /** 专栏搜索列表快捷解析。 */
+    fun parseSearchArticleList(data: org.json.JSONObject): List<PiliArticleItem> {
+        val result = data.optJSONArray("result") ?: return emptyList()
+        val out = mutableListOf<PiliArticleItem>()
+        for (i in 0 until result.length()) {
+            parseSearchArticle(result.optJSONObject(i) ?: continue)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /**
+     * 「综合」搜索（`search/all/v2`）解析，对应 iOS `searchAllMixed`：
+     * `data.result` 是按 `result_type` 分块的数组，逐块分发到对应解析器。
+     */
+    fun parseSearchAll(data: org.json.JSONObject): PiliSearchAllResult {
+        val blocks = data.optJSONArray("result") ?: return PiliSearchAllResult()
+        val videos = mutableListOf<PiliVideoItem>()
+        val users = mutableListOf<PiliSearchUserItem>()
+        val bangumi = mutableListOf<PiliBangumiItem>()
+        val liveRooms = mutableListOf<PiliLiveRoomItem>()
+        for (i in 0 until blocks.length()) {
+            val block = blocks.optJSONObject(i) ?: continue
+            val resultType = block.optString("result_type", "")
+            val rows = block.optJSONArray("data") ?: continue
+            for (j in 0 until rows.length()) {
+                val row = rows.optJSONObject(j) ?: continue
+                when (resultType) {
+                    "video" -> parseSearchVideo(row)?.let { videos.add(it) }
+                    "bili_user" -> parseSearchUser(row)?.let { users.add(it) }
+                    "media_bangumi", "media_ft" -> parseSearchBangumi(row)?.let { bangumi.add(it) }
+                    "live_room" -> parseSearchLive(row)?.let { liveRooms.add(it) }
+                    else -> Unit
+                }
+            }
+        }
+        return PiliSearchAllResult(videos = videos, users = users, bangumi = bangumi, liveRooms = liveRooms)
+    }
 }
 
 /** HTTP 常量（与 iOS 保持一致，供传输层与解析层共用）。 */

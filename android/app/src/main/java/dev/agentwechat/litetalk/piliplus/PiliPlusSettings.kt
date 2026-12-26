@@ -13,12 +13,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +60,8 @@ internal fun PiliPlusSettings(
     val context = LocalContext.current
     val client = rememberPiliClient(context)
     val (defaultQn, setDefaultQn) = rememberPiliDefaultQn(context)
+    val (playerSettings, setPlayerSettings) = rememberPiliPlayerSettings(context)
+    var keywordText by rememberSaveable { mutableStateOf(playerSettings.filterKeywords.joinToString("\n")) }
     var credentials by remember { mutableStateOf(client.credentials) }
     var cookieOpen by remember { mutableStateOf(false) }
     var qrOpen by remember { mutableStateOf(false) }
@@ -169,6 +175,99 @@ internal fun PiliPlusSettings(
                                 onClick = { setDefaultQn(qn) },
                             )
                         }
+                    }
+                }
+            }
+            item {
+                PySectionHeader("播放器与弹幕")
+                PyGroupedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(PyDim.pagePadding), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("播放器手势开关", style = PyTheme.type.body, color = PyTheme.colors.primaryText)
+                            Switch(
+                                checked = playerSettings.gestureEnabled,
+                                onCheckedChange = { setPlayerSettings(playerSettings.copy(gestureEnabled = it)) },
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("省流偏好（优先低码率）", style = PyTheme.type.body, color = PyTheme.colors.primaryText)
+                            Switch(
+                                checked = playerSettings.dataSaver,
+                                onCheckedChange = { setPlayerSettings(playerSettings.copy(dataSaver = it)) },
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("默认开启弹幕", style = PyTheme.type.body, color = PyTheme.colors.primaryText)
+                            Switch(
+                                checked = playerSettings.danmakuEnabled,
+                                onCheckedChange = { setPlayerSettings(playerSettings.copy(danmakuEnabled = it)) },
+                            )
+                        }
+                        Column {
+                            Text("弹幕透明度：" + (playerSettings.danmakuOpacity * 100).toInt() + "%", style = PyTheme.type.caption, color = PyTheme.colors.secondaryText)
+                            Slider(
+                                value = playerSettings.danmakuOpacity,
+                                onValueChange = { setPlayerSettings(playerSettings.copy(danmakuOpacity = it)) },
+                                valueRange = 0.25f..1.0f,
+                            )
+                        }
+                        Column {
+                            Text("弹幕字号倍率：" + String.format(java.util.Locale.US, "%.1fx", playerSettings.danmakuFontScale), style = PyTheme.type.caption, color = PyTheme.colors.secondaryText)
+                            Slider(
+                                value = playerSettings.danmakuFontScale,
+                                onValueChange = { setPlayerSettings(playerSettings.copy(danmakuFontScale = it)) },
+                                valueRange = 0.75f..1.4f,
+                            )
+                        }
+                        Column {
+                            Text("弹幕速度：" + String.format(java.util.Locale.US, "%.1fs", playerSettings.danmakuSpeed), style = PyTheme.type.caption, color = PyTheme.colors.secondaryText)
+                            Slider(
+                                value = playerSettings.danmakuSpeed,
+                                onValueChange = { setPlayerSettings(playerSettings.copy(danmakuSpeed = it)) },
+                                valueRange = 3.0f..10.0f,
+                            )
+                        }
+                        Text("弹幕类型屏蔽", style = PyTheme.type.caption, color = PyTheme.colors.secondaryText)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                "滚动" to playerSettings.blockScroll,
+                                "顶部" to playerSettings.blockTop,
+                                "底部" to playerSettings.blockBottom,
+                                "高级" to playerSettings.blockAdvanced,
+                            ).forEach { (label, blocked) ->
+                                PyFilterPill(
+                                    label = label,
+                                    selected = blocked,
+                                    onClick = {
+                                        val next = when (label) {
+                                            "滚动" -> playerSettings.copy(blockScroll = !blocked)
+                                            "顶部" -> playerSettings.copy(blockTop = !blocked)
+                                            "底部" -> playerSettings.copy(blockBottom = !blocked)
+                                            else -> playerSettings.copy(blockAdvanced = !blocked)
+                                        }
+                                        setPlayerSettings(next)
+                                    },
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = keywordText,
+                            onValueChange = { keywordText = it },
+                            label = { Text("弹幕关键词屏蔽（每行一个）") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                        )
+                        PySecondaryButton(
+                            text = "保存关键词屏蔽",
+                            onClick = {
+                                setPlayerSettings(
+                                    playerSettings.copy(
+                                        filterKeywords = keywordText.split('\n').map { it.trim() }.filter { it.isNotEmpty() },
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
             }

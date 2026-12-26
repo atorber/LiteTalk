@@ -2,10 +2,7 @@ package dev.agentwechat.litetalk.piliplus
 
 import android.graphics.Paint
 import android.graphics.Typeface
-import android.net.Uri
 import android.util.Base64
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -45,7 +43,6 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
 import dev.agentwechat.litetalk.pyui.PyFilterPill
@@ -359,6 +356,7 @@ internal fun PiliLiveRoomScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
     val settings = remember(api) { api.readSettings() }
+    val playerSettings = remember(api) { api.readPlayerSettings() }
 
     var streamUrl by remember(roomId) { mutableStateOf<String?>(null) }
     var loading by remember(roomId) { mutableStateOf(true) }
@@ -372,6 +370,19 @@ internal fun PiliLiveRoomScreen(
     var msgSeq by remember { mutableLongStateOf(0L) }
 
     val webUrl = "https://live.bilibili.com/$roomId"
+
+    val liveSpec = remember(streamUrl) {
+        val url = streamUrl
+        if (url.isNullOrBlank()) {
+            null
+        } else {
+            val headers = mapOf(
+                "Referer" to "https://live.bilibili.com/",
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
+            )
+            if (url.contains(".m3u8")) PiliMediaSourceSpec.Hls(url, headers) else PiliMediaSourceSpec.Progressive(url, headers)
+        }
+    }
 
     LaunchedEffect(roomId, reconnectTick) {
         loading = true
@@ -467,20 +478,15 @@ internal fun PiliLiveRoomScreen(
             when {
                 loading -> CircularProgressIndicator(color = Color.White)
                 !streamUrl.isNullOrBlank() -> {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                val headers = mapOf(
-                                    "Referer" to "https://live.bilibili.com/",
-                                    "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
-                                )
-                                setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
-                                setVideoURI(Uri.parse(streamUrl), headers)
-                                setOnPreparedListener { start() }
-                            }
-                        },
-                    )
+                    key(reconnectTick) {
+                        PiliExoPlayerHost(
+                            spec = liveSpec,
+                            modifier = Modifier.fillMaxSize(),
+                            autoPlay = true,
+                            useController = true,
+                            onError = { /* ExoPlayer 自带弱网重试；用户可用顶部刷新或网页观看兜底 */ },
+                        )
+                    }
                 }
                 else -> {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -502,13 +508,13 @@ internal fun PiliLiveRoomScreen(
                     }
                 }
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val windowMs = 6500f
+                    val windowMs = playerSettings.danmakuSpeed * 1000f
                     val laneCount = 5
                     val textPx = 32f * fontScale
                     fillPaint.textSize = textPx
                     strokePaint.textSize = textPx
                     val laneHeight = (size.height * 0.78f) / laneCount
-                    val active = messages.filter { nowMs - it.arrivedMs in 0..6500 }.takeLast(30)
+                    val active = messages.filter { nowMs - it.arrivedMs in 0..6500 && !PiliDanmakuFilter.keywordBlocked(it.text, playerSettings.filterRules) }.takeLast(30)
                     active.forEach { msg ->
                         val progress = ((nowMs - msg.arrivedMs) / windowMs).coerceIn(0f, 1f)
                         val textWidth = fillPaint.measureText(msg.text)

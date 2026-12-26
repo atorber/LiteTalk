@@ -15,6 +15,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -23,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.i18n.tr
+import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyIconButton
@@ -33,11 +35,12 @@ import dev.agentwechat.litetalk.pyui.PySpinner
 import dev.agentwechat.litetalk.pyui.PyTheme
 
 /**
- * 搜索页：热搜、搜索建议、视频 / UP 主结果（对应 iOS `PiliPlusSearchView`）。
- *
- * 不包含的综合 / 直播 / 番剧 / 专栏结果列入未实现清单。
- * 建议词只在输入过程中短暂展示，不作为独立面板。
+ * 搜索页：热搜、建议词、综合 / 视频 / UP 主 / 直播 / 番剧 / 专栏结果，均支持分页。
+ * 对应 iOS `PiliPlusSearchView` 与 `PiliSearchTab` 的六类页签。
  */
+
+/** 搜索页签顺序（与 iOS `PiliSearchTab.allCases` 一致）。 */
+private val searchTabs = PiliSearchTab.entries
 
 /**
  * 搜索页。
@@ -45,8 +48,7 @@ import dev.agentwechat.litetalk.pyui.PyTheme
  * - [client]：共享客户端；
  * - [onBack]：返回上一页；
  * - [initialKeyword]：进入页面时直接搜索的关键词；
- * - [onOpenVideo]：点击视频结果，打开视频页；
- * - [onOpenUser]：点击 UP 主结果（本批只做列表，不做个人空间）。
+ * - [onOpenVideo] / [onOpenUser] / [onOpenLive] / [onOpenBangumi] / [onOpenArticle]：点击结果路由。
  */
 @Composable
 internal fun PiliPlusSearchScreen(
@@ -56,18 +58,28 @@ internal fun PiliPlusSearchScreen(
     initialKeyword: String = "",
     onOpenVideo: (PiliVideoItem) -> Unit = {},
     onOpenUser: (PiliSearchUserItem) -> Unit = {},
+    onOpenLive: (PiliLiveRoomItem) -> Unit = {},
+    onOpenBangumi: (PiliBangumiItem) -> Unit = {},
+    onOpenArticle: (PiliArticleItem) -> Unit = {},
 ) {
     var query by rememberSaveable { mutableStateOf(initialKeyword) }
     var committed by rememberSaveable { mutableStateOf(initialKeyword) }
-    var tab by rememberSaveable { mutableStateOf(0) }
-    var page by rememberSaveable { mutableStateOf(1) }
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var page by rememberSaveable { mutableIntStateOf(1) }
+
     var videos by remember { mutableStateOf<List<PiliVideoItem>>(emptyList()) }
     var users by remember { mutableStateOf<List<PiliSearchUserItem>>(emptyList()) }
+    var liveRooms by remember { mutableStateOf<List<PiliLiveRoomItem>>(emptyList()) }
+    var bangumi by remember { mutableStateOf<List<PiliBangumiItem>>(emptyList()) }
+    var articles by remember { mutableStateOf<List<PiliArticleItem>>(emptyList()) }
+    var allResult by remember { mutableStateOf<PiliSearchAllResult?>(null) }
     var hot by remember { mutableStateOf<List<PiliSearchHotItem>>(emptyList()) }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val activeTab = searchTabs[tabIndex]
 
     LaunchedEffect(Unit) {
         hot = runCatching { client.fetchHotSearch() }.getOrDefault(emptyList())
@@ -89,21 +101,48 @@ internal fun PiliPlusSearchScreen(
         page = 1
         videos = emptyList()
         users = emptyList()
+        liveRooms = emptyList()
+        bangumi = emptyList()
+        articles = emptyList()
+        allResult = null
         error = null
     }
 
-    LaunchedEffect(committed, tab, page) {
+    LaunchedEffect(committed, tabIndex, page) {
         if (committed.isBlank()) return@LaunchedEffect
         if (page == 1) loading = true else loadingMore = true
         runCatching {
-            if (tab == 0) client.searchVideos(committed, page) else client.searchUsers(committed, page)
-        }.onSuccess { result ->
-            if (tab == 0) {
-                val list = result.filterIsInstance<PiliVideoItem>()
-                videos = if (page == 1) list else videos + list
-            } else {
-                val list = result.filterIsInstance<PiliSearchUserItem>()
-                users = if (page == 1) list else users + list
+            when (activeTab) {
+                PiliSearchTab.All -> {
+                    val fetched = client.searchAllMixed(committed, page)
+                    val prev = allResult
+                    allResult = if (page == 1 || prev == null) fetched else prev.copy(
+                        videos = prev.videos + fetched.videos,
+                        users = prev.users + fetched.users,
+                        bangumi = prev.bangumi + fetched.bangumi,
+                        liveRooms = prev.liveRooms + fetched.liveRooms,
+                    )
+                }
+                PiliSearchTab.Video -> {
+                    val fetched = client.searchVideos(committed, page)
+                    videos = if (page == 1) fetched else videos + fetched
+                }
+                PiliSearchTab.BiliUser -> {
+                    val fetched = client.searchUsers(committed, page)
+                    users = if (page == 1) fetched else users + fetched
+                }
+                PiliSearchTab.Live -> {
+                    val fetched = client.searchLiveRooms(committed, page)
+                    liveRooms = if (page == 1) fetched else liveRooms + fetched
+                }
+                PiliSearchTab.Bangumi -> {
+                    val fetched = client.searchBangumi(committed, page)
+                    bangumi = if (page == 1) fetched else bangumi + fetched
+                }
+                PiliSearchTab.Article -> {
+                    val fetched = client.searchArticles(committed, page)
+                    articles = if (page == 1) fetched else articles + fetched
+                }
             }
         }.onFailure { if (page == 1) error = piliErrorMessage(it) }
         loading = false
@@ -121,7 +160,7 @@ internal fun PiliPlusSearchScreen(
             PySearchField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = tr("搜索视频或 UP 主"),
+                placeholder = "搜索视频 / UP 主 / 直播 / 番剧 / 专栏",
                 modifier = Modifier.weight(1f),
                 onSubmit = { submit(query) },
             )
@@ -130,15 +169,19 @@ internal fun PiliPlusSearchScreen(
             PiliSearchLanding(hot = hot, suggestions = suggestions, onPick = { submit(it) }, modifier = Modifier.fillMaxWidth())
         } else {
             PySegmentedControl(
-                options = listOf(tr("视频"), tr("UP主")),
-                selectedIndex = tab,
-                onSelect = { tab = it; page = 1 },
+                options = searchTabs.map { piliSearchTabName(it) },
+                selectedIndex = tabIndex,
+                onSelect = { tabIndex = it; page = 1 },
                 modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
             )
-            PiliSearchResults(
-                tab = tab,
+            PiliSearchResultsSplit(
+                tab = activeTab,
                 videos = videos,
                 users = users,
+                liveRooms = liveRooms,
+                bangumi = bangumi,
+                articles = articles,
+                allResult = allResult,
                 loading = loading,
                 loadingMore = loadingMore,
                 error = error,
@@ -146,10 +189,23 @@ internal fun PiliPlusSearchScreen(
                 onLoadMore = { if (!loadingMore) page++ },
                 onOpenVideo = onOpenVideo,
                 onOpenUser = onOpenUser,
+                onOpenLive = onOpenLive,
+                onOpenBangumi = onOpenBangumi,
+                onOpenArticle = onOpenArticle,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
     }
+}
+
+/** 页签名。 */
+internal fun piliSearchTabName(tab: PiliSearchTab): String = when (tab) {
+    PiliSearchTab.All -> "综合"
+    PiliSearchTab.Video -> "视频"
+    PiliSearchTab.BiliUser -> "UP主"
+    PiliSearchTab.Live -> "直播"
+    PiliSearchTab.Bangumi -> "番剧"
+    PiliSearchTab.Article -> "专栏"
 }
 
 /** 搜索首页：热搜词条；输入时显示建议词。 */
@@ -194,12 +250,16 @@ private fun PiliSearchLanding(
     }
 }
 
-/** 结果列表（视频 / UP 主），带分页加载。 */
+/** 结果列表分发：按页签渲染对应集合，带分页加载。 */
 @Composable
-private fun PiliSearchResults(
-    tab: Int,
+private fun PiliSearchResultsSplit(
+    tab: PiliSearchTab,
     videos: List<PiliVideoItem>,
     users: List<PiliSearchUserItem>,
+    liveRooms: List<PiliLiveRoomItem>,
+    bangumi: List<PiliBangumiItem>,
+    articles: List<PiliArticleItem>,
+    allResult: PiliSearchAllResult?,
     loading: Boolean,
     loadingMore: Boolean,
     error: String?,
@@ -207,9 +267,19 @@ private fun PiliSearchResults(
     onLoadMore: () -> Unit,
     onOpenVideo: (PiliVideoItem) -> Unit,
     onOpenUser: (PiliSearchUserItem) -> Unit,
+    onOpenLive: (PiliLiveRoomItem) -> Unit,
+    onOpenBangumi: (PiliBangumiItem) -> Unit,
+    onOpenArticle: (PiliArticleItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val empty = if (tab == 0) videos.isEmpty() else users.isEmpty()
+    val isEmpty = when (tab) {
+        PiliSearchTab.All -> allResult == null || (allResult.videos.isEmpty() && allResult.users.isEmpty() && allResult.bangumi.isEmpty() && allResult.liveRooms.isEmpty())
+        PiliSearchTab.Video -> videos.isEmpty()
+        PiliSearchTab.BiliUser -> users.isEmpty()
+        PiliSearchTab.Live -> liveRooms.isEmpty()
+        PiliSearchTab.Bangumi -> bangumi.isEmpty()
+        PiliSearchTab.Article -> articles.isEmpty()
+    }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 8.dp),
@@ -219,22 +289,78 @@ private fun PiliSearchResults(
                 loading = loading,
                 error = error,
                 onRetry = onRetry,
-                empty = !loading && error == null && empty,
-                emptyTitle = if (tab == 0) tr("没有找到相关视频") else tr("没有找到相关 UP 主"),
+                empty = !loading && error == null && isEmpty,
+                emptyTitle = "没有找到相关结果",
             )
         }
-        if (tab == 0) {
-            items(videos) { video -> PiliVideoCard(video = video, onClick = { onOpenVideo(video) }) }
-        } else {
-            items(users) { user -> PiliUserRow(user = user, onClick = { onOpenUser(user) }) }
+        when (tab) {
+            PiliSearchTab.All -> {
+                val combined = allResult
+                if (combined != null) {
+                    items(combined.videos) { PiliVideoCard(video = it, onClick = { onOpenVideo(it) }) }
+                    items(combined.liveRooms) { PiliLiveCard(room = it, onClick = { onOpenLive(it) }) }
+                    items(combined.users) { PiliUserRow(user = it, onClick = { onOpenUser(it) }) }
+                    items(combined.bangumi) { PiliBangumiRow(item = it, onClick = { onOpenBangumi(it) }) }
+                }
+            }
+            PiliSearchTab.Video -> items(videos) { PiliVideoCard(video = it, onClick = { onOpenVideo(it) }) }
+            PiliSearchTab.BiliUser -> items(users) { PiliUserRow(user = it, onClick = { onOpenUser(it) }) }
+            PiliSearchTab.Live -> items(liveRooms) { PiliLiveCard(room = it, onClick = { onOpenLive(it) }) }
+            PiliSearchTab.Bangumi -> items(bangumi) { PiliBangumiRow(item = it, onClick = { onOpenBangumi(it) }) }
+            PiliSearchTab.Article -> items(articles) { PiliArticleRow(item = it, onClick = { onOpenArticle(it) }) }
         }
         if (loadingMore) {
             item {
                 Row(modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.Center) { PySpinner() }
             }
-        } else if (!loading && error == null && !empty) {
+        } else if (!loading && error == null && !isEmpty) {
             item { TextButton(onClick = onLoadMore) { Text(tr("加载更多"), Modifier.padding(vertical = 8.dp)) } }
         }
     }
 }
 
+/** 番剧搜索结果行。 */
+@Composable
+private fun PiliBangumiRow(
+    item: PiliBangumiItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+    ) {
+        Text(item.title, style = PyTheme.type.subheadline, color = PyTheme.colors.primaryText, maxLines = 2)
+        Text(
+            text = listOf(item.badge, item.newEpDesc, item.score).filter { it.isNotBlank() }.joinToString(" · "),
+            style = PyTheme.type.caption,
+            color = PyTheme.colors.secondaryText,
+        )
+    }
+}
+
+/** 专栏搜索结果行。 */
+@Composable
+private fun PiliArticleRow(
+    item: PiliArticleItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PyAvatar(id = item.cvId.toString(), label = item.title)
+        Column(Modifier.padding(start = PyDim.rowSpacing)) {
+            Text(item.title, style = PyTheme.type.subheadline, color = PyTheme.colors.primaryText, maxLines = 2)
+            Text(
+                text = listOf(
+                    item.authorName.ifBlank { "专栏作者" },
+                    piliCountText(item.viewCount) + "阅读",
+                    piliCountText(item.likeCount) + "赞",
+                ).filter { it.isNotBlank() }.joinToString(" · "),
+                style = PyTheme.type.caption,
+                color = PyTheme.colors.secondaryText,
+            )
+        }
+    }
+}

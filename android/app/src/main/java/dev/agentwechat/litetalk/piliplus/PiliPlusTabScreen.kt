@@ -2,9 +2,6 @@ package dev.agentwechat.litetalk.piliplus
 
 import android.graphics.Paint
 import android.graphics.Typeface
-import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,7 +45,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.exoplayer.ExoPlayer
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyEmptyState
@@ -156,6 +153,7 @@ internal fun PiliPlusTabScreen(
     var offlineEntries by remember { mutableStateOf<List<PiliOfflineEntry>>(emptyList()) }
     var pmSessions by remember { mutableStateOf<List<BiliPmSessionItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
+    var searchCategory by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var profile by remember { mutableStateOf<BiliUserProfile?>(null) }
@@ -190,7 +188,20 @@ internal fun PiliPlusTabScreen(
                         emptyList()
                     }
                     PiliFeedSection.Search -> {
-                        if (searchQuery.trim().isEmpty()) emptyList() else api.searchVideos(searchQuery.trim())
+                        val q = searchQuery.trim()
+                        if (q.isEmpty()) {
+                            emptyList()
+                        } else {
+                            when (searchCategory) {
+                                1 -> api.searchLiveRooms(q)
+                                2 -> api.searchBangumi(q)
+                                3 -> {
+                                    articleItems = api.searchArticles(q)
+                                    emptyList()
+                                }
+                                else -> api.searchVideos(q)
+                            }
+                        }
                     }
                     PiliFeedSection.Mine -> {
                         profile = api.fetchUserProfile()
@@ -278,9 +289,24 @@ internal fun PiliPlusTabScreen(
                 PySearchField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = "搜索 B 站视频 / UP 主 / BV 号",
+                    placeholder = "搜索 B 站视频 / 直播 / 番剧 / 专栏",
                     onSubmit = { loadCurrentSection() },
                 )
+                LazyRow(
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(piliSearchCategories) { category ->
+                        PyFilterPill(
+                            label = category,
+                            selected = searchCategory == piliSearchCategories.indexOf(category),
+                            onClick = {
+                                searchCategory = piliSearchCategories.indexOf(category)
+                                loadCurrentSection()
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -605,6 +631,43 @@ internal fun PiliPlusTabScreen(
                     }
                 }
             }
+        } else if (section == PiliFeedSection.Search && searchCategory == 3) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (articleItems.isEmpty() && !loading) {
+                    item {
+                        PyGroupedCard {
+                            PyEmptyState(
+                                icon = PyIcons.article,
+                                title = "暂无相关专栏",
+                                description = "换个关键词重试。",
+                            )
+                        }
+                    }
+                } else {
+                    items(articleItems.size) { idx ->
+                        val art = articleItems[idx]
+                        PyGroupedCard {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().clickable { selectedArticle = art }.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(art.title, style = type.headline, color = colors.primaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (art.summary.isNotBlank()) {
+                                    Text(art.summary, style = type.footnote, color = colors.secondaryText, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(art.author, style = type.caption, color = colors.accent)
+                                    Text("${formatCount(art.views)} 阅读 · ${formatCount(art.likes)} 赞", style = type.caption, color = colors.tertiaryText)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else if (section == PiliFeedSection.Mine) {
             PiliMineSection(
                 api = api,
@@ -691,6 +754,8 @@ internal fun PiliPlusTabScreen(
                                             } else {
                                                 onOpenInWebView("https://live.bilibili.com/${video.bvid.removePrefix("live_")}", video.title)
                                             }
+                                        } else if (video.bvid.startsWith("pgc_")) {
+                                            onOpenInWebView("https://www.bilibili.com/bangumi/play/ss${video.bvid.removePrefix("pgc_")}", video.title)
                                         } else if (video.bvid.isNotBlank()) {
                                             selectedVideo = video
                                         }
@@ -856,11 +921,18 @@ private fun PiliSettingsDialog(
     val colors = PyTheme.colors
     val type = PyTheme.type
     var snapshot by remember { mutableStateOf(api.readSettings()) }
+    var playerSnapshot by remember { mutableStateOf(api.readPlayerSettings()) }
+    var keywordText by remember { mutableStateOf(api.readPlayerSettings().filterKeywords.joinToString("\n")) }
     val qualities = listOf(32 to "480P", 64 to "720P", 80 to "1080P")
 
     fun update(next: PiliSettingsSnapshot) {
         snapshot = next
         api.saveSettings(next)
+    }
+
+    fun updatePlayer(next: PiliPlayerSettings) {
+        playerSnapshot = next
+        api.savePlayerSettings(next)
     }
 
     PyDialog(onDismiss = onDismiss, title = "PiliPlus 播放与弹幕设置", closeLabel = "完成") {
@@ -932,6 +1004,84 @@ private fun PiliSettingsDialog(
                     valueRange = 0.75f..1.4f,
                 )
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("播放器手势开关", style = type.body, color = colors.primaryText)
+                Switch(
+                    checked = playerSnapshot.gestureEnabled,
+                    onCheckedChange = { updatePlayer(playerSnapshot.copy(gestureEnabled = it)) },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("省流偏好（优先低码率）", style = type.body, color = colors.primaryText)
+                Switch(
+                    checked = playerSnapshot.dataSaver,
+                    onCheckedChange = { updatePlayer(playerSnapshot.copy(dataSaver = it)) },
+                )
+            }
+            Column {
+                Text(
+                    text = "弹幕速度：${String.format("%.1fs", playerSnapshot.danmakuSpeed)}",
+                    style = type.caption,
+                    color = colors.secondaryText,
+                )
+                Slider(
+                    value = playerSnapshot.danmakuSpeed,
+                    onValueChange = { updatePlayer(playerSnapshot.copy(danmakuSpeed = it)) },
+                    valueRange = 3.0f..10.0f,
+                )
+            }
+            Text("弹幕类型屏蔽", style = type.caption, color = colors.secondaryText)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "滚动" to playerSnapshot.blockScroll,
+                    "顶部" to playerSnapshot.blockTop,
+                    "底部" to playerSnapshot.blockBottom,
+                    "高级" to playerSnapshot.blockAdvanced,
+                ).forEach { (label, blocked) ->
+                    PyFilterPill(
+                        label = label,
+                        selected = blocked,
+                        onClick = {
+                            updatePlayer(
+                                when (label) {
+                                    "滚动" -> playerSnapshot.copy(blockScroll = !blocked)
+                                    "顶部" -> playerSnapshot.copy(blockTop = !blocked)
+                                    "底部" -> playerSnapshot.copy(blockBottom = !blocked)
+                                    else -> playerSnapshot.copy(blockAdvanced = !blocked)
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+            Column {
+                OutlinedTextField(
+                    value = keywordText,
+                    onValueChange = { keywordText = it },
+                    label = { Text("弹幕关键词屏蔽（每行一个）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                )
+                PySecondaryButton(
+                    text = "保存关键词屏蔽",
+                    onClick = {
+                        updatePlayer(
+                            playerSnapshot.copy(
+                                filterKeywords = keywordText.split('\n').map { it.trim() }.filter { it.isNotEmpty() },
+                            ),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             PySecondaryButton(
                 text = "清除本地 B 站 Cookie 登录态",
                 onClick = {
@@ -959,8 +1109,10 @@ private fun PiliVideoDetailScreen(
     val type = PyTheme.type
 
     val settingsSnapshot = remember(api) { api.readSettings() }
+    val playerSettings = remember(api) { api.readPlayerSettings() }
     var detail by remember(initialItem.bvid) { mutableStateOf(initialItem) }
     var streamUrl by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
+    var playUrlInfo by remember(initialItem.bvid) { mutableStateOf<PiliPlayUrlInfo?>(null) }
     var localCachedPath by remember(initialItem.bvid) { mutableStateOf(cacheStore.findCompletedPath(initialItem.bvid)) }
     var danmaku by remember(initialItem.bvid) { mutableStateOf<List<BiliDanmakuItem>>(emptyList()) }
     var comments by remember(initialItem.bvid) { mutableStateOf<List<BiliCommentItem>>(emptyList()) }
@@ -971,7 +1123,8 @@ private fun PiliVideoDetailScreen(
     var showDanmaku by remember { mutableStateOf(settingsSnapshot.danmakuEnabled) }
     var isExpandedPlayer by remember { mutableStateOf(false) }
     var playbackSec by remember(initialItem.bvid) { mutableFloatStateOf(0f) }
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    var playerRef by remember { mutableStateOf<ExoPlayer?>(null) }
     var loading by remember(initialItem.bvid) { mutableStateOf(true) }
     var showShareDialog by remember { mutableStateOf(false) }
     var shareFeedback by remember { mutableStateOf<String?>(null) }
@@ -1003,6 +1156,7 @@ private fun PiliVideoDetailScreen(
         val cid = full.cid
         if (cid > 0L) {
             streamUrl = runCatching { api.fetchPlayableMp4Url(full.bvid, cid) }.getOrNull()
+            playUrlInfo = runCatching { api.fetchPlayUrlInfo(full.bvid, cid, settingsSnapshot.defaultQuality) }.getOrNull()
             danmaku = runCatching { api.fetchDanmaku(cid, full.aid, full.durationSec) }.getOrDefault(emptyList())
         }
         if (full.aid > 0L) {
@@ -1015,12 +1169,12 @@ private fun PiliVideoDetailScreen(
     }
 
     // Danmaku playback clock + SponsorBlock auto-skip monitor
-    LaunchedEffect(danmaku, showDanmaku, streamUrl, localCachedPath, sponsorSegments) {
+    LaunchedEffect(danmaku, showDanmaku, streamUrl, playUrlInfo, localCachedPath, sponsorSegments) {
         while (true) {
             delay(100)
-            val vv = videoViewRef
-            if (vv != null && vv.isPlaying) {
-                val sec = vv.currentPosition / 1000f
+            val player = playerRef
+            if (player != null && player.isPlaying) {
+                val sec = player.currentPosition / 1000f
                 playbackSec = sec
                 if (settingsSnapshot.sponsorBlockEnabled && sponsorSegments.isNotEmpty()) {
                     val hit = sponsorSegments.firstOrNull { seg ->
@@ -1028,7 +1182,7 @@ private fun PiliVideoDetailScreen(
                     }
                     if (hit != null) {
                         skippedSegmentIds.add(hit.uuid)
-                        runCatching { vv.seekTo((hit.endSec * 1000f).toInt()) }
+                        runCatching { player.seekTo((hit.endSec * 1000f).toLong()) }
                         sponsorNotice = "SponsorBlock 已空降跳过${hit.label} (${hit.startSec.toInt()}s → ${hit.endSec.toInt()}s)"
                     }
                 }
@@ -1049,12 +1203,25 @@ private fun PiliVideoDetailScreen(
             delay(1000)
             sleepRemainingSec -= 1
         }
-        runCatching { videoViewRef?.pause() }
+        runCatching { playerRef?.pause() }
         shareFeedback = "睡眠定时已到期，已自动暂停播放"
         sleepTimerMode = PiliSleepTimerMode.Off
     }
 
-    val effectivePlaybackSource = localCachedPath ?: streamUrl
+    val playHeaders = remember(api) { api.playHeaders() }
+    val effectiveSourceSpec = remember(localCachedPath, playUrlInfo, playHeaders) {
+        val cached = localCachedPath
+        if (cached != null) {
+            PiliMediaSourceSpec.LocalFile(cached)
+        } else {
+            val info = playUrlInfo
+            when (val decision = info?.let { PiliPlayUrl.select(it, preferDash = true) }) {
+                is PiliPlayDecision.Dash -> PiliMediaSourceSpec.Dash(decision.videoUrl, decision.audioUrl, playHeaders)
+                is PiliPlayDecision.Progressive -> PiliMediaSourceSpec.Progressive(decision.url, playHeaders)
+                else -> null
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1096,34 +1263,20 @@ private fun PiliVideoDetailScreen(
         ) {
             when {
                 loading -> CircularProgressIndicator(color = Color.White)
-                !effectivePlaybackSource.isNullOrBlank() -> {
-                    AndroidView(
+                effectiveSourceSpec != null -> {
+                    PiliExoPlayerHost(
+                        spec = effectiveSourceSpec,
                         modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
-                                if (localCachedPath != null) {
-                                    setVideoPath(localCachedPath)
-                                } else {
-                                    val headers = mapOf(
-                                        "Referer" to "https://www.bilibili.com/",
-                                        "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
-                                    )
-                                    setVideoURI(Uri.parse(streamUrl), headers)
-                                }
-                                setOnPreparedListener {
-                                    if (settingsSnapshot.autoPlay) start()
-                                }
-                                setOnCompletionListener {
-                                    if (sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
-                                        sleepTimerMode = PiliSleepTimerMode.Off
-                                        shareFeedback = "本集已播完，睡眠定时已生效"
-                                    }
-                                }
-                                videoViewRef = this
+                        autoPlay = settingsSnapshot.autoPlay,
+                        speed = playbackSpeed,
+                        useController = true,
+                        onPlayerChanged = { playerRef = it },
+                        onEnded = {
+                            if (sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
+                                sleepTimerMode = PiliSleepTimerMode.Off
+                                shareFeedback = "本集已播完，睡眠定时已生效"
                             }
                         },
-                        update = { vv -> videoViewRef = vv },
                     )
                 }
                 else -> {
@@ -1153,7 +1306,7 @@ private fun PiliVideoDetailScreen(
                     }
                 }
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val windowSec = 6.5f
+                    val windowSec = playerSettings.danmakuSpeed
                     val laneCount = if (isExpandedPlayer) 7 else 5
                     val textPx = 34f * fontScale
                     fillPaint.textSize = textPx
@@ -1161,7 +1314,7 @@ private fun PiliVideoDetailScreen(
                     val laneHeight = (size.height * 0.78f) / laneCount
                     val activeList = danmaku.filter { item ->
                         val age = playbackSec - item.timeSec
-                        age in 0f..windowSec
+                        age in 0f..windowSec && !PiliDanmakuFilter.keywordBlocked(item.text, playerSettings.filterRules)
                     }.take(36)
 
                     activeList.forEachIndexed { idx, item ->
@@ -1211,6 +1364,13 @@ private fun PiliVideoDetailScreen(
                     label = if (isExpandedPlayer) "收起大屏" else "大屏播放",
                     selected = isExpandedPlayer,
                     onClick = { isExpandedPlayer = !isExpandedPlayer },
+                )
+            }
+            item {
+                PyFilterPill(
+                    label = if (playbackSpeed == 1f) "倍速" else "${playbackSpeed}x",
+                    selected = playbackSpeed != 1f,
+                    onClick = { playbackSpeed = nextPiliPlaybackSpeed(playbackSpeed) },
                 )
             }
             item {
@@ -1526,3 +1686,14 @@ private fun formatBytes(bytes: Long): String = when {
     bytes >= 1024L -> String.format("%.0f KB", bytes / 1024.0)
     else -> "$bytes B"
 }
+
+/** 倍速档位：离散点击切换，规避滑动手势误触。 */
+private val piliVideoSpeeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+private fun nextPiliPlaybackSpeed(current: Float): Float {
+    val index = piliVideoSpeeds.indexOfFirst { it == current }
+    return piliVideoSpeeds[(index + 1) % piliVideoSpeeds.size]
+}
+
+/** 搜索分类（旧子系统内嵌搜索的页签，按下标对应 [searchCategory]）。 */
+private val piliSearchCategories = listOf("视频", "直播", "番剧", "专栏")

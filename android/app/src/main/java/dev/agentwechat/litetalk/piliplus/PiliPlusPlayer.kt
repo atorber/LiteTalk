@@ -1,6 +1,7 @@
 package dev.agentwechat.litetalk.piliplus
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,20 +27,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.exoplayer.ExoPlayer
 import dev.agentwechat.litetalk.i18n.tr
 import dev.agentwechat.litetalk.pyui.PyDim
 import dev.agentwechat.litetalk.pyui.PyIcons
 import dev.agentwechat.litetalk.pyui.PyInlineTopBar
 import dev.agentwechat.litetalk.pyui.PyTheme
+import kotlinx.coroutines.delay
 
 /**
- * 视频播放器：`VideoView` + 播放 / 暂停 / 进度。
+ * 视频播放器：AndroidX Media3 (ExoPlayer) 内核。
  *
- * 与 iOS `PiliPlusPlayerView` 对齐本批范围：只做 durl 直链渐进式播放，
- * 不做横屏全屏 / 画中画 / 弹幕覆盖；清晰度切换由视频页替换 [stream] 完成。
- * B 站直链需要 Referer 与 UA 请求头，因此用 `setVideoURI(uri, headers)`。
+ * 与 iOS `PiliPlusPlayerView` 对齐本批范围：渐进流（durl）播放 + 播放/暂停/进度 + 倍速；
+ * DASH/清晰度切换由视频页完成，这里只消费 [stream] 已解析出的直链。
+ * B 站直链需要 Referer / UA 请求头，由 [PiliExoPlayerHost] 的 `DefaultHttpDataSource` 注入。
  */
+
+/** 可选倍速档位（离散点击切换，避免滑动手势误触）。 */
+private val piliPlaybackSpeeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
 /**
  * 内嵌播放器。
@@ -58,12 +63,16 @@ internal fun PiliPlayerView(
     onEnded: () -> Unit = {},
     onError: (String) -> Unit = {},
 ) {
+    var player by remember { mutableStateOf<ExoPlayer?>(null) }
     var playing by remember { mutableStateOf(false) }
-    var loading by remember { mutableStateOf(false) }
     var position by remember { mutableIntStateOf(0) }
     var duration by remember { mutableIntStateOf(0) }
     var seekTo by remember { mutableStateOf<Int?>(null) }
-    var videoView by remember { mutableStateOf<android.widget.VideoView?>(null) }
+    var speedIndex by remember { mutableIntStateOf(1) }
+
+    val spec = remember(stream) {
+        stream?.let { PiliMediaSourceSpec.Progressive(it.url, it.headers) }
+    }
 
     Box(
         modifier = modifier.fillMaxWidth().aspectRatio(16f / 9f)
@@ -76,58 +85,35 @@ internal fun PiliPlayerView(
             }
             return@Box
         }
-        AndroidView(
+        PiliExoPlayerHost(
+            spec = spec,
             modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                android.widget.VideoView(ctx).apply {
-                    videoView = this
-                    setOnPreparedListener { mp ->
-                        duration = mp.duration
-                        loading = false
-                        if (autoPlay) {
-                            start()
-                            playing = true
-                        }
-                    }
-                    setOnCompletionListener { playing = false; onEnded() }
-                    setOnErrorListener { _, what, _ ->
-                        loading = false
-                        playing = false
-                        onError(tr("播放出错（{0}）", what))
-                        true
-                    }
-                }
+            autoPlay = autoPlay,
+            speed = piliPlaybackSpeeds[speedIndex],
+            useController = false,
+            onPlayerChanged = { exo ->
+                player = exo
+                playing = exo?.isPlaying ?: false
             },
-            onRelease = { it.stopPlayback() },
-            update = { view ->
-                val tag = view.tag as? String
-                if (tag != stream.url) {
-                    view.tag = stream.url
-                    loading = true
-                    position = 0
-                    duration = 0
-                    view.setVideoURI(android.net.Uri.parse(stream.url), stream.headers)
-                    if (autoPlay) view.start()
-                }
-                if (seekTo != null) {
-                    view.seekTo(seekTo!!)
-                    seekTo = null
-                }
+            onEnded = {
+                playing = false
+                onEnded()
             },
+            onError = { onError(it) },
         )
-        if (loading) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(tr("正在加载视频…"), color = Color.White, style = PyTheme.type.footnote)
-            }
-        }
-        LaunchedEffect(stream.url) {
+        LaunchedEffect(stream.url, player) {
             while (true) {
-                val view = videoView
-                if (view != null) {
-                    if (duration == 0 && view.duration > 0) duration = view.duration
-                    position = view.currentPosition
+                val exo = player
+                if (exo != null) {
+                    if (duration == 0 && exo.duration > 0) duration = exo.duration.toInt()
+                    position = exo.currentPosition.toInt()
+                    playing = exo.isPlaying
+                    if (seekTo != null) {
+                        exo.seekTo(seekTo!!.toLong())
+                        seekTo = null
+                    }
                 }
-                kotlinx.coroutines.delay(500)
+                delay(500)
             }
         }
         Row(
@@ -137,12 +123,12 @@ internal fun PiliPlayerView(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = {
-                val view = videoView ?: return@IconButton
-                if (view.isPlaying) {
-                    view.pause()
+                val exo = player ?: return@IconButton
+                if (exo.isPlaying) {
+                    exo.pause()
                     playing = false
                 } else {
-                    view.start()
+                    exo.play()
                     playing = true
                 }
             }) {
@@ -158,6 +144,15 @@ internal fun PiliPlayerView(
                 value = if (duration > 0) position.toFloat() / duration else 0f,
                 onValueChange = { f -> seekTo = (f * duration).toInt() },
                 modifier = Modifier.weight(2f),
+            )
+            Text(
+                text = piliPlaybackSpeeds[speedIndex].let { if (it == 1f) "倍速" else "${it}x" },
+                color = Color.White,
+                style = PyTheme.type.caption,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { speedIndex = (speedIndex + 1) % piliPlaybackSpeeds.size }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
     }

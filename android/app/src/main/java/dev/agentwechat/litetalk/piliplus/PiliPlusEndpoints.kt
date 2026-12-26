@@ -21,6 +21,7 @@ internal object PiliEndpoints {
     const val HOT_SEARCH = "https://s.search.bilibili.com/main/hotword"
     const val SEARCH_SUGGEST = "https://s.search.bilibili.com/main/suggest"
     const val SEARCH_TYPE = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+    const val SEARCH_ALL = "https://api.bilibili.com/x/web-interface/wbi/search/all/v2"
     const val VIDEO_DETAIL = "https://api.bilibili.com/x/web-interface/view/detail"
     const val PLAY_URL_WBI = "https://api.bilibili.com/x/player/wbi/playurl"
     const val PLAY_URL = "https://api.bilibili.com/x/player/playurl"
@@ -98,6 +99,36 @@ internal object PiliEndpoints {
         "page_size" to "20",
     )
 
+    /** 综合搜索，对应 iOS `searchAllMixed` 的 query。 */
+    fun searchAllQuery(keyword: String, page: Int) = mapOf(
+        "keyword" to keyword,
+        "page" to maxOf(1, page).toString(),
+    )
+
+    /** 直播间搜索，对应 iOS `searchLiveRooms` 的 query。 */
+    fun searchLiveQuery(keyword: String, page: Int) = mapOf(
+        "search_type" to "live_room",
+        "keyword" to keyword,
+        "page" to maxOf(1, page).toString(),
+        "page_size" to "20",
+    )
+
+    /** 番剧 / PGC 搜索，对应 iOS `searchBangumi` 的 query。 */
+    fun searchBangumiQuery(keyword: String, page: Int) = mapOf(
+        "search_type" to "media_bangumi",
+        "keyword" to keyword,
+        "page" to maxOf(1, page).toString(),
+        "page_size" to "20",
+    )
+
+    /** 专栏搜索，对应 iOS `searchArticles` 的 query。 */
+    fun searchArticleQuery(keyword: String, page: Int) = mapOf(
+        "search_type" to "article",
+        "keyword" to keyword,
+        "page" to maxOf(1, page).toString(),
+        "page_size" to "20",
+    )
+
     /** 视频详情，对应 iOS `fetchVideoDetail` 的 query。 */
     fun videoDetailQuery(bvid: String, aid: Long): Map<String, String> {
         if (bvid.isNotEmpty()) return mapOf("bvid" to bvid)
@@ -121,6 +152,21 @@ internal object PiliEndpoints {
     /** 播放地址兜底（html5），对应 iOS fallback 的附加参数。 */
     fun playStreamFallbackQuery(bvid: String, aid: Long, cid: Long, qn: Int): Map<String, String> {
         val query = playStreamQuery(bvid, aid, cid, qn).toMutableMap()
+        query["platform"] = "html5"
+        query["high_quality"] = "1"
+        return query
+    }
+
+    /** DASH 播放地址（fnval=17 → durl | DASH），供 Media3 选流。 */
+    fun playStreamDashQuery(bvid: String, aid: Long, cid: Long, qn: Int): Map<String, String> {
+        val query = playStreamQuery(bvid, aid, cid, qn).toMutableMap()
+        query["fnval"] = "17"
+        return query
+    }
+
+    /** DASH 播放地址兜底（html5）。 */
+    fun playStreamDashFallbackQuery(bvid: String, aid: Long, cid: Long, qn: Int): Map<String, String> {
+        val query = playStreamDashQuery(bvid, aid, cid, qn).toMutableMap()
         query["platform"] = "html5"
         query["high_quality"] = "1"
         return query

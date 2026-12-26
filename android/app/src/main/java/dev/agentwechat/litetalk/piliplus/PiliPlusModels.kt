@@ -193,6 +193,39 @@ internal data class PiliSearchUserItem(
     val isFollowed: Boolean,
 )
 
+/** 番剧 / PGC 搜索结果，对应 iOS `PiliBangumiItem`（搜索页精简版）。 */
+internal data class PiliBangumiItem(
+    val seasonId: Long,
+    val title: String,
+    val coverURL: String,
+    val badge: String,
+    val newEpDesc: String,
+    val score: String,
+    val viewCount: Long,
+    val firstAid: Long,
+    val firstBvid: String,
+    val firstCid: Long,
+)
+
+/** 专栏搜索结果，对应 iOS `PiliArticleListItem`（搜索页精简版）。 */
+internal data class PiliArticleItem(
+    val cvId: Long,
+    val title: String,
+    val summary: String,
+    val coverURL: String,
+    val authorName: String,
+    val viewCount: Long,
+    val likeCount: Long,
+)
+
+/** 「综合」搜索的混合结果，对应 iOS `PiliSearchAllResult`。 */
+internal data class PiliSearchAllResult(
+    val videos: List<PiliVideoItem> = emptyList(),
+    val users: List<PiliSearchUserItem> = emptyList(),
+    val bangumi: List<PiliBangumiItem> = emptyList(),
+    val liveRooms: List<PiliLiveRoomItem> = emptyList(),
+)
+
 /** 直播间条目，对应 iOS `PiliLiveRoomItem`。 */
 internal data class PiliLiveRoomItem(
     val roomid: Long,
@@ -223,10 +256,14 @@ internal enum class PiliRankingPartition(val rid: Int) {
 /** 首页信息流分类（本批实现推荐 / 热门 / 排行 / 直播；番剧属未实现范围）。 */
 internal enum class PiliFeedCategory { Recommend, Popular, Ranking, Live }
 
-/** 搜索结果页签（本批只实现视频与 UP 主）。 */
+/** 搜索结果页签：综合 / 视频 / UP 主 / 直播 / 番剧 / 专栏。 */
 internal enum class PiliSearchTab(val searchType: String) {
+    All("all"),
     Video("video"),
     BiliUser("bili_user"),
+    Live("live_room"),
+    Bangumi("media_bangumi"),
+    Article("article"),
 }
 
 /**
