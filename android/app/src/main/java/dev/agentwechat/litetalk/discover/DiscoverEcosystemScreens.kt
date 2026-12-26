@@ -872,6 +872,7 @@ private data class FinderFeedItem(
     val author: String,
     val title: String,
     val videoUrl: String,
+    val decodeKey: String = "",
     val coverUrl: String,
     val likeCount: Int,
 )
@@ -941,123 +942,13 @@ internal fun FinderScreen(
             Text(it, style = type.footnote, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
         }
 
-        var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-        var isPaused by remember { mutableStateOf(false) }
-        var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-        var seekHudText by remember { mutableStateOf<String?>(null) }
-
         if (playingItem != null && playingItem!!.videoUrl.isNotBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(230.dp)
-                    .background(Color.Black)
-                    .pointerInput(playingItem?.id) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                val vv = videoViewRef ?: return@detectTapGestures
-                                if (vv.isPlaying) {
-                                    vv.pause()
-                                    isPaused = true
-                                } else {
-                                    vv.start()
-                                    isPaused = false
-                                }
-                            },
-                        )
-                    }
-                    .pointerInput(playingItem?.id) {
-                        var deltaMs = 0
-                        detectHorizontalDragGestures(
-                            onDragStart = { deltaMs = 0 },
-                            onHorizontalDrag = { _, dragAmount ->
-                                deltaMs += (dragAmount * 120).toInt()
-                                val sec = deltaMs / 1000
-                                seekHudText = if (sec >= 0) "快进 +${sec}s" else "快退 ${sec}s"
-                            },
-                            onDragEnd = {
-                                val vv = videoViewRef
-                                if (vv != null && deltaMs != 0) {
-                                    val target = (vv.currentPosition + deltaMs).coerceAtLeast(0)
-                                    runCatching { vv.seekTo(target) }
-                                }
-                                seekHudText = null
-                            },
-                            onDragCancel = { seekHudText = null },
-                        )
-                    },
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
-                            setVideoURI(Uri.parse(playingItem!!.videoUrl))
-                            setOnPreparedListener { mp ->
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                    runCatching {
-                                        mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
-                                    }
-                                }
-                                isPaused = false
-                                start()
-                            }
-                            videoViewRef = this
-                        }
-                    },
-                    update = { vv ->
-                        videoViewRef = vv
-                        val url = playingItem?.videoUrl ?: return@AndroidView
-                        if (vv.tag != url) {
-                            vv.tag = url
-                            vv.setVideoURI(Uri.parse(url))
-                            isPaused = false
-                            vv.start()
-                        }
-                    },
-                )
-                if (isPaused) {
-                    Icon(
-                        imageVector = PyIcons.play,
-                        contentDescription = "已暂停",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(52.dp),
-                    )
-                }
-                seekHudText?.let { hud ->
-                    Text(
-                        text = hud,
-                        style = type.headline,
-                        color = Color.White,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = 0.65f))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-                Text(
-                    text = "${playbackSpeed}x",
-                    style = type.caption,
-                    color = Color.White,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .clickable {
-                            playbackSpeed = when (playbackSpeed) {
-                                1.0f -> 1.5f
-                                1.5f -> 2.0f
-                                else -> 1.0f
-                            }
-                            feedback = "已切换倍速：${playbackSpeed}x（双击暂停/播放，左右滑快进退）"
-                        }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
+            FinderStreamingVideoPlayer(
+                mediaUrl = playingItem!!.videoUrl,
+                decodeKey = playingItem!!.decodeKey.ifBlank { null },
+                featureCall = featureCall,
+                onFeedback = { feedback = it },
+            )
         }
 
         LazyColumn(
@@ -1087,18 +978,29 @@ internal fun FinderScreen(
                                         playingItem = item
                                     } else {
                                         scope.launch {
-                                            val prep = runCatching {
+                                            val detail = runCatching {
                                                 callMobileFeature(
                                                     featureCall,
-                                                    "finder_prepare_video",
-                                                    JSONObject().put("objectId", item.id),
+                                                    "finder_action",
+                                                    JSONObject()
+                                                        .put("op", "detail")
+                                                        .put("objectId", item.id),
                                                 )
                                             }.getOrNull()
-                                            val url = prep?.optJSONObject("data")?.optString("url")
-                                                ?: prep?.optString("url")
-                                                ?: ""
+                                            val parsed = detail?.let { parseFinderItems(it) }.orEmpty().firstOrNull()
+                                            val url = parsed?.videoUrl?.ifBlank {
+                                                detail?.optJSONObject("data")?.optString("videoUrl")
+                                                    ?: detail?.optJSONObject("data")?.optString("url")
+                                                    ?: detail?.optString("url")
+                                                    ?: ""
+                                            }.orEmpty()
+                                            val key = parsed?.decodeKey?.ifBlank {
+                                                detail?.optJSONObject("data")?.optString("decodeKey")
+                                                    ?: detail?.optJSONObject("data")?.optString("decode_key")
+                                                    ?: ""
+                                            }.orEmpty()
                                             if (url.isNotBlank()) {
-                                                playingItem = item.copy(videoUrl = url)
+                                                playingItem = item.copy(videoUrl = url, decodeKey = key)
                                             } else {
                                                 feedback = "该视频暂无可播放地址"
                                             }
@@ -1142,7 +1044,7 @@ internal fun FinderScreen(
 }
 
 private fun parseFinderItems(reply: JSONObject): List<FinderFeedItem> {
-    val data = reply.optJSONObject("data") ?: reply
+    val data = reply.optJSONObject("finder") ?: reply.optJSONObject("data") ?: reply
     val arr = data.optJSONArray("objects")
         ?: data.optJSONArray("items")
         ?: data.optJSONArray("feeds")
@@ -1150,13 +1052,33 @@ private fun parseFinderItems(reply: JSONObject): List<FinderFeedItem> {
     return buildList {
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
+            val firstMedia = obj.optJSONArray("media")?.optJSONObject(0)
             val id = obj.optString("id").ifBlank { obj.optString("objectId") }
             val author = obj.optString("nickname").ifBlank { obj.optString("author") }
             val title = obj.optString("description").ifBlank { obj.optString("title") }
-            val videoUrl = obj.optString("videoUrl").ifBlank { obj.optString("url") }
-            val coverUrl = obj.optString("coverUrl").ifBlank { obj.optString("thumbUrl") }
+            val videoUrl = obj.optString("videoUrl")
+                .ifBlank { obj.optString("mediaUrl") }
+                .ifBlank { firstMedia?.optString("url").orEmpty() }
+                .ifBlank { obj.optString("url") }
+            val decodeKey = obj.optString("decodeKey")
+                .ifBlank { obj.optString("decode_key") }
+                .ifBlank { firstMedia?.optString("decodeKey").orEmpty() }
+                .ifBlank { firstMedia?.optString("decode_key").orEmpty() }
+            val coverUrl = obj.optString("coverUrl")
+                .ifBlank { obj.optString("thumbUrl") }
+                .ifBlank { firstMedia?.optString("thumbUrl").orEmpty() }
             val likes = obj.optInt("likeCount", 0)
-            add(FinderFeedItem(id = id, author = author, title = title, videoUrl = videoUrl, coverUrl = coverUrl, likeCount = likes))
+            add(
+                FinderFeedItem(
+                    id = id,
+                    author = author,
+                    title = title,
+                    videoUrl = videoUrl,
+                    decodeKey = decodeKey,
+                    coverUrl = coverUrl,
+                    likeCount = likes,
+                ),
+            )
         }
     }
 }
@@ -1349,6 +1271,8 @@ private data class TopStoryItem(
     val source: String,
     val summary: String,
     val url: String,
+    val videoUrl: String = "",
+    val decodeKey: String = "",
 )
 
 @Composable
@@ -1364,6 +1288,8 @@ internal fun TopStoryScreen(
     var query by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<TopStoryItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
+    var playingVideo by remember { mutableStateOf<TopStoryItem?>(null) }
+    var feedback by remember { mutableStateOf<String?>(null) }
 
     fun load(keyword: String = "") {
         scope.launch {
@@ -1377,20 +1303,24 @@ internal fun TopStoryScreen(
                 }
             }
             val reply = runCatching { callMobileFeature(featureCall, "topstory_action", params) }.getOrNull()
-            val data = reply?.optJSONObject("data") ?: reply
+            val data = reply?.optJSONObject("topStory") ?: reply?.optJSONObject("data") ?: reply
             val arr = data?.optJSONArray("items") ?: data?.optJSONArray("articles") ?: JSONArray()
             items = buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val title = obj.optString("title")
                     val url = obj.optString("url").ifBlank { obj.optString("link") }
-                    if (title.isBlank() && url.isBlank()) continue
+                    val videoUrl = obj.optString("videoUrl").ifBlank { obj.optString("mediaUrl") }
+                    val decodeKey = obj.optString("decodeKey").ifBlank { obj.optString("decode_key") }
+                    if (title.isBlank() && url.isBlank() && videoUrl.isBlank()) continue
                     add(
                         TopStoryItem(
-                            title = title.ifBlank { url },
+                            title = title.ifBlank { url.ifBlank { "看一看视频" } },
                             source = obj.optString("source").ifBlank { obj.optString("author") },
                             summary = obj.optString("summary").ifBlank { obj.optString("digest") },
                             url = url,
+                            videoUrl = videoUrl,
+                            decodeKey = decodeKey,
                         ),
                     )
                 }
@@ -1412,11 +1342,49 @@ internal fun TopStoryScreen(
             PySearchField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = "搜索看一看热点文章",
+                placeholder = "搜索看一看热点文章或视频",
                 onSubmit = { load(query.trim()) },
             )
         }
         if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = colors.accent)
+        feedback?.let {
+            Text(it, style = type.footnote, color = colors.accent, modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 4.dp))
+        }
+        playingVideo?.let { activeVideo ->
+            if (activeVideo.videoUrl.isNotBlank()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    FinderStreamingVideoPlayer(
+                        mediaUrl = activeVideo.videoUrl,
+                        decodeKey = activeVideo.decodeKey.ifBlank { null },
+                        featureCall = featureCall,
+                        onFeedback = { feedback = it },
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surface)
+                            .padding(horizontal = PyDim.pagePadding, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            activeVideo.title,
+                            style = type.footnote,
+                            color = colors.primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "关闭播放",
+                            style = type.footnote,
+                            color = colors.accent,
+                            modifier = Modifier.clickable { playingVideo = null },
+                        )
+                    }
+                }
+            }
+        }
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
@@ -1437,12 +1405,31 @@ internal fun TopStoryScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        if (article.url.isNotBlank()) onOpenWebUrl(article.url, article.title)
+                                        if (article.videoUrl.isNotBlank()) {
+                                            playingVideo = article
+                                        } else if (article.url.isNotBlank()) {
+                                            onOpenWebUrl(article.url, article.title)
+                                        }
                                     }
                                     .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(article.title, style = type.headline, color = colors.primaryText, maxLines = 2)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        article.title,
+                                        style = type.headline,
+                                        color = colors.primaryText,
+                                        maxLines = 2,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (article.videoUrl.isNotBlank()) {
+                                        Text("视频", style = type.caption, color = colors.accent, modifier = Modifier.padding(start = 8.dp))
+                                    }
+                                }
                                 if (article.summary.isNotBlank()) {
                                     Text(article.summary, style = type.footnote, color = colors.secondaryText, maxLines = 2)
                                 }

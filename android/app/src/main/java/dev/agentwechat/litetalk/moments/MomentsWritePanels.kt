@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,6 +66,17 @@ internal enum class MomentVisibility(val wire: String, val label: String) {
     PRIVATE("private", "仅自己可见"),
     INCLUDE("include", "部分可见"),
     EXCLUDE("exclude", "不给谁看"),
+}
+
+/** 朋友圈发布内容模式（对齐 Rust `MomentPostShareCard` 富内容发表）。 */
+internal enum class MomentComposeMode(val label: String) {
+    MEDIA("图文/视频"),
+    LINK("网页链接"),
+    ARTICLE("公众号文章"),
+    MUSIC("音乐"),
+    TING("听一听"),
+    MINI_PROGRAM("小程序"),
+    CHANNELS("视频号"),
 }
 
 /** 朋友圈交互请求构造（严格对齐 `rust/crates/protocol-bridge/src/moments.rs` `Intent`）。 */
@@ -128,13 +140,22 @@ internal fun MomentsComposerScreen(
     val colors = PyTheme.colors
     val type = PyTheme.type
 
+    var mode by remember { mutableStateOf(MomentComposeMode.MEDIA) }
     var content by remember { mutableStateOf("") }
     var visibility by remember { mutableStateOf(MomentVisibility.PUBLIC) }
+    var audienceUsersText by remember { mutableStateOf("") }
     var locationName by remember { mutableStateOf("") }
     var pickedLocation by remember { mutableStateOf<PickedLocation?>(null) }
     var showLocationPicker by remember { mutableStateOf(false) }
     val imageUris = remember { mutableStateListOf<Uri>() }
     var videoUri by remember { mutableStateOf<Uri?>(null) }
+    // Rich share-card fields
+    var cardTitle by remember { mutableStateOf("") }
+    var cardUrl by remember { mutableStateOf("https://") }
+    var cardSubtitle by remember { mutableStateOf("") }
+    var cardSource by remember { mutableStateOf("") }
+    var cardExtraId by remember { mutableStateOf("") }
+    var cardExtraPath by remember { mutableStateOf("") }
     var publishing by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
 
@@ -152,7 +173,15 @@ internal fun MomentsComposerScreen(
         }
     }
 
-    val canPublish = !publishing && (content.trim().isNotEmpty() || imageUris.isNotEmpty() || videoUri != null)
+    val canPublish = !publishing && when (mode) {
+        MomentComposeMode.MEDIA -> content.trim().isNotEmpty() || imageUris.isNotEmpty() || videoUri != null
+        MomentComposeMode.LINK, MomentComposeMode.ARTICLE ->
+            cardTitle.trim().isNotEmpty() && (cardUrl.trim().startsWith("http://") || cardUrl.trim().startsWith("https://"))
+        MomentComposeMode.MUSIC -> cardTitle.trim().isNotEmpty()
+        MomentComposeMode.TING -> cardExtraId.trim().isNotEmpty()
+        MomentComposeMode.MINI_PROGRAM -> cardTitle.trim().isNotEmpty() && cardExtraId.trim().isNotEmpty()
+        MomentComposeMode.CHANNELS -> cardExtraId.trim().isNotEmpty() && cardExtraPath.trim().isNotEmpty()
+    }
 
     Column(modifier.fillMaxSize()) {
         PyInlineTopBar(title = "发表朋友圈", onBack = onBack)
@@ -164,6 +193,25 @@ internal fun MomentsComposerScreen(
             notice?.let { msg -> item { PyNotice(content = msg, action = PyNoticeAction("知道了", onClick = { notice = null }), modifier = Modifier.fillMaxWidth()) } }
 
             item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(MomentComposeMode.entries) { m ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (mode == m) colors.accent else colors.cardBackground,
+                            modifier = Modifier.clickable { mode = m },
+                        ) {
+                            Text(
+                                text = m.label,
+                                style = type.footnote,
+                                color = if (mode == m) androidx.compose.ui.graphics.Color.White else colors.primaryText,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
                 PyGroupedCard {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(PyDim.pagePadding),
@@ -173,29 +221,178 @@ internal fun MomentsComposerScreen(
                             value = content,
                             onValueChange = { content = it.take(2000) },
                             label = { Text("这一刻的想法…") },
-                            minLines = 4,
+                            minLines = if (mode == MomentComposeMode.MEDIA) 4 else 2,
                             maxLines = 10,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PySecondaryButton(
-                                text = if (imageUris.isEmpty()) "选择图片（最多9张）" else "已选 ${imageUris.size} 张图片",
-                                enabled = !publishing,
-                                onClick = { multiImagePicker.launch("image/*") },
-                                modifier = Modifier.weight(1f),
-                            )
-                            PySecondaryButton(
-                                text = if (videoUri == null) "选择视频" else "已选 1 个视频",
-                                enabled = !publishing,
-                                onClick = { videoPicker.launch("video/*") },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        if (imageUris.isNotEmpty() || videoUri != null) {
-                            TextButton(
-                                onClick = { imageUris.clear(); videoUri = null },
-                                enabled = !publishing,
-                            ) { Text("清除已选媒体") }
+                        if (mode == MomentComposeMode.MEDIA) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PySecondaryButton(
+                                    text = if (imageUris.isEmpty()) "选择图片（最多9张）" else "已选 ${imageUris.size} 张图片",
+                                    enabled = !publishing,
+                                    onClick = { multiImagePicker.launch("image/*") },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PySecondaryButton(
+                                    text = if (videoUri == null) "选择视频" else "已选 1 个视频",
+                                    enabled = !publishing,
+                                    onClick = { videoPicker.launch("video/*") },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (imageUris.isNotEmpty() || videoUri != null) {
+                                TextButton(
+                                    onClick = { imageUris.clear(); videoUri = null },
+                                    enabled = !publishing,
+                                ) { Text("清除已选媒体") }
+                            }
+                        } else {
+                            when (mode) {
+                                MomentComposeMode.LINK, MomentComposeMode.ARTICLE -> {
+                                    OutlinedTextField(
+                                        value = cardTitle,
+                                        onValueChange = { cardTitle = it.take(160) },
+                                        label = { Text(if (mode == MomentComposeMode.ARTICLE) "文章标题" else "链接标题") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardUrl,
+                                        onValueChange = { cardUrl = it.take(512) },
+                                        label = { Text("页面 URL（https://...）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSubtitle,
+                                        onValueChange = { cardSubtitle = it.take(240) },
+                                        label = { Text(if (mode == MomentComposeMode.ARTICLE) "文章摘要（可选）" else "链接描述（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSource,
+                                        onValueChange = { cardSource = it.take(64) },
+                                        label = { Text(if (mode == MomentComposeMode.ARTICLE) "公众号名称（可选）" else "来源名称（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                MomentComposeMode.MUSIC -> {
+                                    OutlinedTextField(
+                                        value = cardTitle,
+                                        onValueChange = { cardTitle = it.take(120) },
+                                        label = { Text("歌曲名称") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSubtitle,
+                                        onValueChange = { cardSubtitle = it.take(100) },
+                                        label = { Text("歌手（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardUrl,
+                                        onValueChange = { cardUrl = it.take(512) },
+                                        label = { Text("歌曲详情页 URL（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardExtraPath,
+                                        onValueChange = { cardExtraPath = it.take(512) },
+                                        label = { Text("音频流 URL（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                MomentComposeMode.TING -> {
+                                    OutlinedTextField(
+                                        value = cardExtraId,
+                                        onValueChange = { cardExtraId = it.take(160) },
+                                        label = { Text("听一听 Listen ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardTitle,
+                                        onValueChange = { cardTitle = it.take(120) },
+                                        label = { Text("音频标题（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardUrl,
+                                        onValueChange = { cardUrl = it.take(512) },
+                                        label = { Text("分享链接（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                MomentComposeMode.MINI_PROGRAM -> {
+                                    OutlinedTextField(
+                                        value = cardTitle,
+                                        onValueChange = { cardTitle = it.take(120) },
+                                        label = { Text("小程序卡片标题") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardExtraId,
+                                        onValueChange = { cardExtraId = it.take(120) },
+                                        label = { Text("小程序原始 ID（gh_...@app）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardExtraPath,
+                                        onValueChange = { cardExtraPath = it.take(256) },
+                                        label = { Text("目标页面路径（可选，如 pages/index/index）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSubtitle,
+                                        onValueChange = { cardSubtitle = it.take(160) },
+                                        label = { Text("卡片描述（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                MomentComposeMode.CHANNELS -> {
+                                    OutlinedTextField(
+                                        value = cardExtraId,
+                                        onValueChange = { cardExtraId = it.take(128) },
+                                        label = { Text("视频号 Object ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardExtraPath,
+                                        onValueChange = { cardExtraPath = it.take(128) },
+                                        label = { Text("视频号 Nonce ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSource,
+                                        onValueChange = { cardSource = it.take(80) },
+                                        label = { Text("创作者昵称（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = cardSubtitle,
+                                        onValueChange = { cardSubtitle = it.take(240) },
+                                        label = { Text("视频描述（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                MomentComposeMode.MEDIA -> Unit
+                            }
                         }
                     }
                 }
@@ -208,8 +405,8 @@ internal fun MomentsComposerScreen(
                         modifier = Modifier.fillMaxWidth().padding(PyDim.pagePadding),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(MomentVisibility.PUBLIC, MomentVisibility.PRIVATE).forEach { opt ->
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(MomentVisibility.entries) { opt ->
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (visibility == opt) colors.accent.copy(alpha = 0.14f) else colors.groupedBackground,
@@ -223,6 +420,23 @@ internal fun MomentsComposerScreen(
                                     )
                                 }
                             }
+                        }
+                        if (visibility == MomentVisibility.INCLUDE || visibility == MomentVisibility.EXCLUDE) {
+                            OutlinedTextField(
+                                value = audienceUsersText,
+                                onValueChange = { audienceUsersText = it.take(512) },
+                                label = {
+                                    Text(
+                                        if (visibility == MomentVisibility.INCLUDE) {
+                                            "可见好友 wxid（逗号分隔）"
+                                        } else {
+                                            "屏蔽好友 wxid（逗号分隔）"
+                                        },
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                         OutlinedTextField(
                             value = locationName,
@@ -269,28 +483,71 @@ internal fun MomentsComposerScreen(
                                 val blobs = mutableListOf<ByteArray>()
                                 var mediaKind = "none"
                                 var videoDurationSeconds = 1
-                                if (videoUri != null) {
-                                    val prepared = ChatMediaPreparer.prepareVideo(context, videoUri!!)
-                                    if (prepared == null) {
-                                        notice = "视频无法读取或超过 24 MB 限制。"
-                                        publishing = false
-                                        return@launch
+                                var shareCardJson: JSONObject? = null
+                                if (mode == MomentComposeMode.MEDIA) {
+                                    if (videoUri != null) {
+                                        val prepared = ChatMediaPreparer.prepareVideo(context, videoUri!!)
+                                        if (prepared == null) {
+                                            notice = "视频无法读取或超过 24 MB 限制。"
+                                            publishing = false
+                                            return@launch
+                                        }
+                                        blobs.add(prepared.movieBytes)
+                                        blobs.add(prepared.posterJpeg)
+                                        videoDurationSeconds = prepared.durationSeconds.coerceAtLeast(1)
+                                        mediaKind = "video"
+                                    } else if (imageUris.isNotEmpty()) {
+                                        for (u in imageUris) {
+                                            val prep = ChatMediaPreparer.prepareImage(context, u, keepOriginal = false)
+                                            if (prep != null) blobs.add(prep.jpeg)
+                                        }
+                                        if (blobs.isEmpty()) {
+                                            notice = "未能读取任何图片。"
+                                            publishing = false
+                                            return@launch
+                                        }
+                                        mediaKind = "images"
                                     }
-                                    blobs.add(prepared.movieBytes)
-                                    blobs.add(prepared.posterJpeg)
-                                    videoDurationSeconds = prepared.durationSeconds.coerceAtLeast(1)
-                                    mediaKind = "video"
-                                } else if (imageUris.isNotEmpty()) {
-                                    for (u in imageUris) {
-                                        val prep = ChatMediaPreparer.prepareImage(context, u, keepOriginal = false)
-                                        if (prep != null) blobs.add(prep.jpeg)
+                                } else {
+                                    mediaKind = "share_card"
+                                    shareCardJson = when (mode) {
+                                        MomentComposeMode.LINK -> JSONObject()
+                                            .put("kind", "link")
+                                            .put("title", cardTitle.trim())
+                                            .put("url", cardUrl.trim())
+                                            .put("description", cardSubtitle.trim())
+                                            .put("sourceName", cardSource.trim())
+                                        MomentComposeMode.ARTICLE -> JSONObject()
+                                            .put("kind", "article")
+                                            .put("title", cardTitle.trim())
+                                            .put("url", cardUrl.trim())
+                                            .put("digest", cardSubtitle.trim())
+                                            .put("sourceName", cardSource.trim())
+                                        MomentComposeMode.MUSIC -> JSONObject()
+                                            .put("kind", "music")
+                                            .put("title", cardTitle.trim())
+                                            .put("singer", cardSubtitle.trim())
+                                            .put("webUrl", cardUrl.trim().takeIf { it != "https://" }.orEmpty())
+                                            .put("dataUrl", cardExtraPath.trim())
+                                        MomentComposeMode.TING -> JSONObject()
+                                            .put("kind", "ting_listen")
+                                            .put("listenId", cardExtraId.trim())
+                                            .put("title", cardTitle.trim())
+                                            .put("url", cardUrl.trim().takeIf { it != "https://" }.orEmpty())
+                                        MomentComposeMode.MINI_PROGRAM -> JSONObject()
+                                            .put("kind", "mini_program")
+                                            .put("title", cardTitle.trim())
+                                            .put("description", cardSubtitle.trim())
+                                            .put("appUsername", cardExtraId.trim())
+                                            .put("pagePath", cardExtraPath.trim())
+                                        MomentComposeMode.CHANNELS -> JSONObject()
+                                            .put("kind", "channels_video")
+                                            .put("objectId", cardExtraId.trim())
+                                            .put("objectNonceId", cardExtraPath.trim())
+                                            .put("nickname", cardSource.trim())
+                                            .put("desc", cardSubtitle.trim())
+                                        MomentComposeMode.MEDIA -> null
                                     }
-                                    if (blobs.isEmpty()) {
-                                        notice = "未能读取任何图片。"
-                                        publishing = false
-                                        return@launch
-                                    }
-                                    mediaKind = "image"
                                 }
 
                                 val intent = JSONObject()
@@ -301,6 +558,13 @@ internal fun MomentsComposerScreen(
                                     .put("content", content.trim())
                                     .put("mediaKind", mediaKind)
                                 if (mediaKind == "video") intent.put("videoDurationSeconds", videoDurationSeconds)
+                                if (shareCardJson != null) intent.put("shareCard", shareCardJson)
+                                val users = audienceUsersText.split(",", "，", " ").map(String::trim).filter(String::isNotEmpty)
+                                if (visibility == MomentVisibility.INCLUDE && users.isNotEmpty()) {
+                                    intent.put("visibleUsers", JSONArray(users))
+                                } else if (visibility == MomentVisibility.EXCLUDE && users.isNotEmpty()) {
+                                    intent.put("hiddenUsers", JSONArray(users))
+                                }
                                 if (locationName.trim().isNotEmpty()) {
                                     intent.put(
                                         "location",

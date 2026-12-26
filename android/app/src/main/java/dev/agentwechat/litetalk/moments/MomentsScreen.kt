@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -106,12 +107,14 @@ internal fun MomentsScreen(
     publishMoment: (suspend (intent: JSONObject, mediaBlobs: List<ByteArray>) -> JSONObject)? = null,
     fetchMedia: MomentMediaFetcher? = null,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestCall by rememberUpdatedState(call)
     val state = remember(account) { MomentsReadState(account) }
     var author by remember(account) { mutableStateOf<MomentsAuthorState?>(null) }
     var composing by remember(account) { mutableStateOf(false) }
     var showingInbox by remember(account) { mutableStateOf(false) }
+    var showingArchive by remember(account) { mutableStateOf(false) }
     var commentingPost by remember(account) { mutableStateOf<MomentPost?>(null) }
     var interactionNotice by remember(account) { mutableStateOf<String?>(null) }
     var viewingMedia by remember(account) { mutableStateOf<MomentViewerRequest?>(null) }
@@ -127,6 +130,13 @@ internal fun MomentsScreen(
         onDispose { lifecycle.removeObserver(observer); state.cancel(); latestAuthor?.setActive(false) }
     }
     LaunchedEffect(state) { state.loadFeed(scope, { latestCall(it) }, "refresh") }
+    LaunchedEffect(state.posts) {
+        if (state.posts.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                MomentsSealedArchive.retainPosts(context, account, state.posts)
+            }
+        }
+    }
     fun openAuthor(post: MomentPost) {
         state.cancel()
         author?.setActive(false)
@@ -144,6 +154,14 @@ internal fun MomentsScreen(
                 state.refresh(scope) { latestCall(it) }
             },
             onBack = { composing = false },
+            modifier = modifier,
+        )
+        return
+    }
+    if (showingArchive) {
+        MomentsArchiveScreen(
+            account = account,
+            onBack = { showingArchive = false },
             modifier = modifier,
         )
         return
@@ -202,6 +220,13 @@ internal fun MomentsScreen(
                                 tint = colors.accent,
                             )
                         }
+                    }
+                    IconButton(onClick = { showingArchive = true }) {
+                        Icon(
+                            imageVector = PyIcons.lock,
+                            contentDescription = "本机留存归档",
+                            tint = colors.accent,
+                        )
                     }
                     IconButton(onClick = { showingInbox = true }) {
                         Icon(

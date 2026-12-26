@@ -78,12 +78,54 @@ internal data class BiliPmSessionItem(
     val unreadCount: Int,
 )
 
+internal data class BiliSponsorSegment(
+    val uuid: String,
+    val category: String,
+    val startSec: Float,
+    val endSec: Float,
+) {
+    val label: String
+        get() = when (category) {
+            "sponsor" -> "赞助广告"
+            "selfpromo" -> "无偿推广"
+            "intro" -> "片头"
+            "outro" -> "片尾"
+            "interaction" -> "一键三连提醒"
+            else -> "跳过片段"
+        }
+}
+
+internal data class BiliArticleSummary(
+    val cvId: Long,
+    val title: String,
+    val author: String,
+    val summary: String,
+    val views: Long,
+    val likes: Long,
+)
+
+internal data class BiliArticleDetail(
+    val cvId: Long,
+    val title: String,
+    val author: String,
+    val publishTime: String,
+    val paragraphs: List<String>,
+    val webUrl: String,
+)
+
+internal data class BiliLiveDanmuHost(
+    val host: String,
+    val wssPort: Int,
+    val token: String,
+)
+
 internal data class PiliSettingsSnapshot(
     val defaultQuality: Int,
     val danmakuEnabled: Boolean,
     val danmakuOpacity: Float,
     val danmakuFontScale: Float,
     val autoPlay: Boolean,
+    val sponsorBlockEnabled: Boolean = true,
 )
 
 /**
@@ -119,6 +161,7 @@ internal class PiliPlusApi(
         danmakuOpacity = prefs.getFloat(KEY_DANMAKU_OPACITY, 0.88f).coerceIn(0.25f, 1.0f),
         danmakuFontScale = prefs.getFloat(KEY_DANMAKU_SCALE, 1.0f).coerceIn(0.75f, 1.4f),
         autoPlay = prefs.getBoolean(KEY_AUTO_PLAY, true),
+        sponsorBlockEnabled = prefs.getBoolean(KEY_SPONSORBLOCK_ENABLED, true),
     )
 
     fun saveSettings(next: PiliSettingsSnapshot) {
@@ -128,6 +171,7 @@ internal class PiliPlusApi(
             .putFloat(KEY_DANMAKU_OPACITY, next.danmakuOpacity.coerceIn(0.25f, 1.0f))
             .putFloat(KEY_DANMAKU_SCALE, next.danmakuFontScale.coerceIn(0.75f, 1.4f))
             .putBoolean(KEY_AUTO_PLAY, next.autoPlay)
+            .putBoolean(KEY_SPONSORBLOCK_ENABLED, next.sponsorBlockEnabled)
             .apply()
     }
 
@@ -421,6 +465,179 @@ internal class PiliPlusApi(
         }
     }
 
+    /**
+     * Fetches community-curated SponsorBlock (BilibiliSponsorBlock `bsbsb.top`)
+     * skip segments for a given BV video ID.
+     */
+    suspend fun fetchSponsorSegments(bvid: String): List<BiliSponsorSegment> = withContext(Dispatchers.IO) {
+        if (bvid.isBlank()) return@withContext emptyList()
+        val categories = URLEncoder.encode(
+            "[\"sponsor\",\"selfpromo\",\"intro\",\"outro\",\"interaction\"]",
+            "UTF-8",
+        )
+        val url = "https://bsbsb.top/api/skipSegments?videoID=${URLEncoder.encode(bvid, "UTF-8")}&categories=$categories"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 6_000
+            readTimeout = 8_000
+            setRequestProperty("User-Agent", "LiteTalk-PiliPlus/1.0")
+        }
+        try {
+            if (conn.responseCode != 200) return@withContext emptyList()
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val arr = JSONArray(body)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val seg = obj.optJSONArray("segment") ?: continue
+                    if (seg.length() < 2) continue
+                    val start = seg.optDouble(0, -1.0).toFloat()
+                    val end = seg.optDouble(1, -1.0).toFloat()
+                    if (start < 0f || end <= start) continue
+                    add(
+                        BiliSponsorSegment(
+                            uuid = obj.optString("UUID").ifBlank { "$bvid-$i" },
+                            category = obj.optString("category", "sponsor"),
+                            startSec = start,
+                            endSec = end,
+                        ),
+                    )
+                }
+            }.sortedBy { it.startSec }
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun fetchArticleList(): List<BiliArticleSummary> = withContext(Dispatchers.IO) {
+        val json = getJson("https://api.bilibili.com/x/article/recommends?cid=0&pn=1&ps=20")
+        val arr = json.optJSONArray("data") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val cvId = obj.optLong("id", 0L)
+                val title = stripHtmlTags(obj.optString("title"))
+                if (cvId <= 0L || title.isBlank()) continue
+                val author = obj.optJSONObject("author")?.optString("name").orEmpty().ifBlank { "专栏作者" }
+                val stats = obj.optJSONObject("stats")
+                add(
+                    BiliArticleSummary(
+                        cvId = cvId,
+                        title = title,
+                        author = author,
+                        summary = stripHtmlTags(obj.optString("summary")),
+                        views = stats?.optLong("view", 0L) ?: 0L,
+                        likes = stats?.optLong("like", 0L) ?: 0L,
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun fetchArticleDetail(cvId: Long): BiliArticleDetail = withContext(Dispatchers.IO) {
+        val webUrl = "https://www.bilibili.com/read/cv$cvId"
+        val meta = runCatching { getJson("https://api.bilibili.com/x/article/viewinfo?id=$cvId") }.getOrNull()
+        val data = meta?.optJSONObject("data")
+        val title = stripHtmlTags(data?.optString("title").orEmpty()).ifBlank { "专栏 cv$cvId" }
+        val author = data?.optString("author_name").orEmpty().ifBlank { "专栏作者" }
+
+        val html = runCatching {
+            val conn = openConnection(webUrl)
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                } else {
+                    ""
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault("")
+
+        val paragraphs = extractArticleParagraphs(html)
+        BiliArticleDetail(
+            cvId = cvId,
+            title = title,
+            author = author,
+            publishTime = "cv$cvId",
+            paragraphs = if (paragraphs.isNotEmpty()) paragraphs else listOf("该专栏包含动态渲染排版，可点击右上角在内置浏览器阅读全文。"),
+            webUrl = webUrl,
+        )
+    }
+
+    suspend fun fetchLiveDanmuInfo(roomId: Long): BiliLiveDanmuHost? = withContext(Dispatchers.IO) {
+        if (roomId <= 0L) return@withContext null
+        val json = getJson("https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=$roomId&type=0")
+        val data = json.optJSONObject("data") ?: return@withContext null
+        val token = data.optString("token")
+        val hosts = data.optJSONArray("host_list")
+        val first = hosts?.optJSONObject(0)
+        val host = first?.optString("host").orEmpty().ifBlank { "broadcastlv.chat.bilibili.com" }
+        val port = first?.optInt("wss_port", 443)?.takeIf { it > 0 } ?: 443
+        BiliLiveDanmuHost(host = host, wssPort = port, token = token)
+    }
+
+    suspend fun fetchLivePlayUrl(roomId: Long): String? = withContext(Dispatchers.IO) {
+        if (roomId <= 0L) return@withContext null
+        val json = getJson(
+            "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=$roomId&protocol=0,1&format=0,1,2&codec=0,1&qn=150",
+        )
+        val streams = json.optJSONObject("data")
+            ?.optJSONObject("playurl_info")
+            ?.optJSONObject("playurl")
+            ?.optJSONArray("stream")
+            ?: return@withContext null
+
+        var fallbackUrl: String? = null
+        for (i in 0 until streams.length()) {
+            val s = streams.optJSONObject(i) ?: continue
+            val protoName = s.optString("protocol_name")
+            val formats = s.optJSONArray("format") ?: continue
+            for (j in 0 until formats.length()) {
+                val fmt = formats.optJSONObject(j) ?: continue
+                val codecs = fmt.optJSONArray("codec") ?: continue
+                for (k in 0 until codecs.length()) {
+                    val codec = codecs.optJSONObject(k) ?: continue
+                    val baseUrl = codec.optString("base_url")
+                    val urlInfos = codec.optJSONArray("url_info") ?: continue
+                    val info = urlInfos.optJSONObject(0) ?: continue
+                    val host = info.optString("host")
+                    val extra = info.optString("extra")
+                    if (host.isBlank() || baseUrl.isBlank()) continue
+                    val full = normalizeCoverUrl("$host$baseUrl$extra")
+                    if (protoName == "http_hls" || full.contains(".m3u8")) {
+                        return@withContext full
+                    }
+                    if (fallbackUrl == null) fallbackUrl = full
+                }
+            }
+        }
+        fallbackUrl
+    }
+
+    private fun extractArticleParagraphs(html: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val bodySection = html.substringAfter("read-article-holder", missingDelimiterValue = html)
+            .substringBefore("article-footer-box", missingDelimiterValue = html)
+            .take(120_000)
+        val regex = Regex("<(?:p|h[1-6]|li)[^>]*>(.*?)</(?:p|h[1-6]|li)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        return regex.findAll(bodySection)
+            .map { match ->
+                stripHtmlTags(match.groupValues[1])
+                    .replace("&nbsp;", " ")
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .trim()
+            }
+            .filter { it.length >= 2 }
+            .take(120)
+            .toList()
+    }
+
     private fun parseVideoArray(arr: JSONArray): List<BiliVideoItem> = buildList {
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -551,6 +768,7 @@ internal class PiliPlusApi(
         private const val KEY_DANMAKU_OPACITY = "pili_danmaku_opacity"
         private const val KEY_DANMAKU_SCALE = "pili_danmaku_scale"
         private const val KEY_AUTO_PLAY = "pili_auto_play"
+        private const val KEY_SPONSORBLOCK_ENABLED = "pili_sponsorblock_enabled"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         private val WBI_MIXIN_KEY_ENC_TAB = intArrayOf(

@@ -58,6 +58,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
 import dev.agentwechat.litetalk.AppPrivacyHost
+import dev.agentwechat.litetalk.call.RingBackSettingsScreen
 import dev.agentwechat.litetalk.pyui.PySectionHeader
 import dev.agentwechat.litetalk.pyui.PySegmentedControl
 import dev.agentwechat.litetalk.pyui.PySwitch
@@ -88,6 +89,7 @@ internal fun SettingsScreen(
     val value = preferences.observeAsState()
     var accountsPage by rememberSaveable { mutableStateOf(false) }
     var connectionPage by rememberSaveable { mutableStateOf(false) }
+    var ringBackPage by rememberSaveable { mutableStateOf(false) }
     var savedCount by remember { mutableStateOf<Int?>(null) }
     var autoDownloadAccount by remember { mutableStateOf<String?>(null) }
     var autoDownloadBytes by remember { mutableStateOf(0L) }
@@ -108,6 +110,14 @@ internal fun SettingsScreen(
     }
     if (accountsPage) {
         AccountsScreen(onBack = { accountsPage = false }, onSelect = onSelectAccount, modifier = modifier)
+        return
+    }
+    if (ringBackPage && callFeature != null) {
+        RingBackSettingsScreen(
+            callFeature = callFeature,
+            onBack = { ringBackPage = false },
+            modifier = modifier,
+        )
         return
     }
     if (connectionPage && autoDownloadAccount != null) {
@@ -342,6 +352,22 @@ internal fun SettingsScreen(
                 onApplyPrivacyFlag = { AppPrivacyHost.applySecureFlag(it) },
                 onNotice = { notice = it },
             )
+            if (callFeature != null) {
+                SettingsSection("通话与来电铃声", footer = "搜索、试听并设置微信来电铃声；拨出通话自动播放柔和回铃音，并接入 Android Telecom 系统通话管理。") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { ringBackPage = true }
+                            .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(PyIcons.music, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("微信来电铃声（RingBack）", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
+                        Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
             if (autoAccount != null) {
                 SettingsSection("连接、线路与账号安全", footer = "支持查询本机授权、TCP 直连拨测、刷新路由及分级退出。") {
                     Row(

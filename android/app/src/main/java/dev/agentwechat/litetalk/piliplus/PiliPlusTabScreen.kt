@@ -77,9 +77,19 @@ private enum class PiliFeedSection(val label: String) {
     Dynamic("动态"),
     Bangumi("番剧"),
     Live("直播"),
+    Articles("专栏"),
+    Offline("离线"),
     Messages("私信"),
     Search("搜索"),
     Mine("我的"),
+}
+
+private enum class PiliSleepTimerMode(val label: String, val minutes: Int) {
+    Off("关闭", 0),
+    Min15("15 分钟", 15),
+    Min30("30 分钟", 30),
+    Min60("60 分钟", 60),
+    EndOfVideo("播完本集", -1),
 }
 
 /**
@@ -96,16 +106,41 @@ internal fun PiliPlusTabScreen(
 ) {
     val context = LocalContext.current
     val api = remember(context, accountId) { PiliPlusApi(context, accountId) }
+    val cacheStore = remember(context, accountId) { PiliOfflineCacheStore(context, accountId) }
     var selectedVideo by remember { mutableStateOf<BiliVideoItem?>(null) }
+    var selectedLive by remember { mutableStateOf<Triple<Long, String, String>?>(null) }
+    var selectedArticle by remember { mutableStateOf<BiliArticleSummary?>(null) }
 
     if (selectedVideo != null) {
         PiliVideoDetailScreen(
             api = api,
+            cacheStore = cacheStore,
             initialItem = selectedVideo!!,
             shareTargets = shareTargets,
             onShareToWeChat = onShareToWeChat,
             onOpenInWebView = onOpenInWebView,
             onBack = { selectedVideo = null },
+        )
+        return
+    }
+    if (selectedLive != null) {
+        val (roomId, roomTitle, roomAuthor) = selectedLive!!
+        PiliLiveRoomScreen(
+            api = api,
+            roomId = roomId,
+            title = roomTitle,
+            author = roomAuthor,
+            onOpenInWebView = onOpenInWebView,
+            onBack = { selectedLive = null },
+        )
+        return
+    }
+    if (selectedArticle != null) {
+        PiliArticleReaderScreen(
+            api = api,
+            summary = selectedArticle!!,
+            onOpenInWebView = onOpenInWebView,
+            onBack = { selectedArticle = null },
         )
         return
     }
@@ -117,6 +152,8 @@ internal fun PiliPlusTabScreen(
     var section by remember { mutableStateOf(PiliFeedSection.Recommend) }
     var items by remember { mutableStateOf<List<BiliVideoItem>>(emptyList()) }
     var dynamicItems by remember { mutableStateOf<List<BiliDynamicItem>>(emptyList()) }
+    var articleItems by remember { mutableStateOf<List<BiliArticleSummary>>(emptyList()) }
+    var offlineEntries by remember { mutableStateOf<List<PiliOfflineEntry>>(emptyList()) }
     var pmSessions by remember { mutableStateOf<List<BiliPmSessionItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
@@ -140,6 +177,14 @@ internal fun PiliPlusTabScreen(
                     }
                     PiliFeedSection.Bangumi -> api.fetchBangumiTimeline()
                     PiliFeedSection.Live -> api.fetchLiveRecommend()
+                    PiliFeedSection.Articles -> {
+                        articleItems = api.fetchArticleList()
+                        emptyList()
+                    }
+                    PiliFeedSection.Offline -> {
+                        offlineEntries = cacheStore.listEntries()
+                        emptyList()
+                    }
                     PiliFeedSection.Messages -> {
                         pmSessions = api.fetchPrivateMessages()
                         emptyList()
@@ -153,7 +198,12 @@ internal fun PiliPlusTabScreen(
                     }
                 }
             }.onSuccess { fetched ->
-                if (section != PiliFeedSection.Mine && section != PiliFeedSection.Dynamic && section != PiliFeedSection.Messages) {
+                if (section != PiliFeedSection.Mine &&
+                    section != PiliFeedSection.Dynamic &&
+                    section != PiliFeedSection.Messages &&
+                    section != PiliFeedSection.Articles &&
+                    section != PiliFeedSection.Offline
+                ) {
                     items = fetched
                 }
             }.onFailure {
@@ -367,6 +417,194 @@ internal fun PiliPlusTabScreen(
                     }
                 }
             }
+        } else if (section == PiliFeedSection.Articles) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (articleItems.isEmpty() && !loading) {
+                    item {
+                        PyGroupedCard {
+                            PyEmptyState(
+                                icon = PyIcons.article,
+                                title = "暂无推荐专栏",
+                                description = "点击右上角刷新加载 B 站专栏推荐。",
+                            )
+                        }
+                    }
+                } else {
+                    items(articleItems.size) { idx ->
+                        val art = articleItems[idx]
+                        PyGroupedCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedArticle = art }
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = art.title,
+                                    style = type.headline,
+                                    color = colors.primaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (art.summary.isNotBlank()) {
+                                    Text(
+                                        text = art.summary,
+                                        style = type.footnote,
+                                        color = colors.secondaryText,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(art.author, style = type.caption, color = colors.accent)
+                                    Text(
+                                        text = "${formatCount(art.views)} 阅读 · ${formatCount(art.likes)} 赞",
+                                        style = type.caption,
+                                        color = colors.tertiaryText,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (section == PiliFeedSection.Offline) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (offlineEntries.isEmpty() && !loading) {
+                    item {
+                        PyGroupedCard {
+                            PyEmptyState(
+                                icon = PyIcons.download,
+                                title = "暂无离线缓存视频",
+                                description = "在视频详情页点击“离线缓存”即可支持断点续传下载到本地离线观看。",
+                            )
+                        }
+                    }
+                } else {
+                    items(offlineEntries.size) { idx ->
+                        val entry = offlineEntries[idx]
+                        PyGroupedCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = entry.isCompleted) {
+                                        selectedVideo = BiliVideoItem(
+                                            bvid = entry.bvid,
+                                            aid = 0L,
+                                            cid = entry.cid,
+                                            title = entry.title,
+                                            author = entry.author,
+                                            coverUrl = "",
+                                            durationSec = 0,
+                                            viewCount = 0L,
+                                            danmakuCount = 0L,
+                                            description = "已从本地离线缓存打开",
+                                        )
+                                    }
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = entry.title,
+                                            style = type.headline,
+                                            color = colors.primaryText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${entry.author.ifBlank { entry.bvid }} · ${formatBytes(entry.downloadedBytes)}" +
+                                                if (entry.totalBytes > 0L) " / ${formatBytes(entry.totalBytes)}" else "",
+                                            style = type.caption,
+                                            color = colors.secondaryText,
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        if (!entry.isCompleted && entry.sourceUrl.isNotBlank()) {
+                                            PyFilterPill(
+                                                label = if (entry.status == "downloading") "暂停" else "续传",
+                                                selected = entry.status == "downloading",
+                                                onClick = {
+                                                    if (entry.status == "downloading") {
+                                                        cacheStore.cancelDownload(entry.bvid)
+                                                    } else {
+                                                        scope.launch {
+                                                            cacheStore.downloadWithRangeResume(
+                                                                item = BiliVideoItem(
+                                                                    bvid = entry.bvid,
+                                                                    aid = 0L,
+                                                                    cid = entry.cid,
+                                                                    title = entry.title,
+                                                                    author = entry.author,
+                                                                    coverUrl = "",
+                                                                    durationSec = 0,
+                                                                    viewCount = 0L,
+                                                                    danmakuCount = 0L,
+                                                                ),
+                                                                playUrl = entry.sourceUrl,
+                                                                cookieHeader = api.cookieHeader,
+                                                                onProgress = {
+                                                                    offlineEntries = cacheStore.listEntries()
+                                                                },
+                                                            )
+                                                            offlineEntries = cacheStore.listEntries()
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = PyIcons.delete,
+                                            contentDescription = "删除缓存",
+                                            tint = colors.destructive,
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clickable {
+                                                    cacheStore.deleteEntry(entry.bvid)
+                                                    offlineEntries = cacheStore.listEntries()
+                                                },
+                                        )
+                                    }
+                                }
+                                if (entry.status == "downloading" || entry.status == "paused") {
+                                    LinearProgressIndicator(
+                                        progress = { entry.progress },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = colors.accent,
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        entry.isCompleted -> "已完成 · 点击直接离线播放"
+                                        entry.status == "downloading" -> "下载中 ${(entry.progress * 100).toInt()}%"
+                                        entry.status == "paused" -> "已暂停（支持 Range 断点续传）"
+                                        else -> "下载中断，点击续传重试"
+                                    },
+                                    style = type.caption,
+                                    color = if (entry.isCompleted) colors.accent else colors.tertiaryText,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         } else if (section == PiliFeedSection.Mine) {
             PiliMineSection(
                 api = api,
@@ -447,8 +685,12 @@ internal fun PiliPlusTabScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         if (video.bvid.startsWith("live_")) {
-                                            val roomId = video.bvid.removePrefix("live_")
-                                            onOpenInWebView("https://live.bilibili.com/$roomId", video.title)
+                                            val roomId = video.bvid.removePrefix("live_").toLongOrNull()
+                                            if (roomId != null && roomId > 0L) {
+                                                selectedLive = Triple(roomId, video.title, video.author)
+                                            } else {
+                                                onOpenInWebView("https://live.bilibili.com/${video.bvid.removePrefix("live_")}", video.title)
+                                            }
                                         } else if (video.bvid.isNotBlank()) {
                                             selectedVideo = video
                                         }
@@ -655,6 +897,17 @@ private fun PiliSettingsDialog(
                     onCheckedChange = { update(snapshot.copy(autoPlay = it)) },
                 )
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("SponsorBlock 自动空降跳过广告", style = type.body, color = colors.primaryText)
+                Switch(
+                    checked = snapshot.sponsorBlockEnabled,
+                    onCheckedChange = { update(snapshot.copy(sponsorBlockEnabled = it)) },
+                )
+            }
             Column {
                 Text(
                     text = "弹幕透明度：${(snapshot.danmakuOpacity * 100).toInt()}%",
@@ -694,6 +947,7 @@ private fun PiliSettingsDialog(
 @Composable
 private fun PiliVideoDetailScreen(
     api: PiliPlusApi,
+    cacheStore: PiliOfflineCacheStore,
     initialItem: BiliVideoItem,
     shareTargets: List<WeChatShareTarget>,
     onShareToWeChat: suspend (threadId: String, title: String, description: String, url: String) -> Boolean,
@@ -707,8 +961,13 @@ private fun PiliVideoDetailScreen(
     val settingsSnapshot = remember(api) { api.readSettings() }
     var detail by remember(initialItem.bvid) { mutableStateOf(initialItem) }
     var streamUrl by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
+    var localCachedPath by remember(initialItem.bvid) { mutableStateOf(cacheStore.findCompletedPath(initialItem.bvid)) }
     var danmaku by remember(initialItem.bvid) { mutableStateOf<List<BiliDanmakuItem>>(emptyList()) }
     var comments by remember(initialItem.bvid) { mutableStateOf<List<BiliCommentItem>>(emptyList()) }
+    var sponsorSegments by remember(initialItem.bvid) { mutableStateOf<List<BiliSponsorSegment>>(emptyList()) }
+    val skippedSegmentIds = remember(initialItem.bvid) { mutableSetOf<String>() }
+    var sponsorNotice by remember(initialItem.bvid) { mutableStateOf<String?>(null) }
+
     var showDanmaku by remember { mutableStateOf(settingsSnapshot.danmakuEnabled) }
     var isExpandedPlayer by remember { mutableStateOf(false) }
     var playbackSec by remember(initialItem.bvid) { mutableFloatStateOf(0f) }
@@ -717,10 +976,28 @@ private fun PiliVideoDetailScreen(
     var showShareDialog by remember { mutableStateOf(false) }
     var shareFeedback by remember { mutableStateOf<String?>(null) }
 
+    // Sleep timer state
+    var sleepTimerMode by remember { mutableStateOf(PiliSleepTimerMode.Off) }
+    var sleepRemainingSec by remember { mutableIntStateOf(0) }
+    var showSleepDialog by remember { mutableStateOf(false) }
+
+    // Offline cache download progress
+    var cacheEntry by remember(initialItem.bvid) {
+        mutableStateOf(cacheStore.listEntries().firstOrNull { it.bvid == initialItem.bvid })
+    }
+
+    // DLNA casting state
+    var showDlnaDialog by remember { mutableStateOf(false) }
+    var dlnaScanning by remember { mutableStateOf(false) }
+    var dlnaDevices by remember { mutableStateOf<List<DlnaRendererDevice>>(emptyList()) }
+    var activeDlnaDevice by remember { mutableStateOf<DlnaRendererDevice?>(null) }
+    var dlnaStatus by remember { mutableStateOf<String?>(null) }
+
     val videoWebUrl = "https://www.bilibili.com/video/${detail.bvid}"
 
     LaunchedEffect(initialItem.bvid) {
         loading = true
+        localCachedPath = cacheStore.findCompletedPath(initialItem.bvid)
         val full = runCatching { api.fetchVideoDetail(initialItem.bvid) }.getOrNull() ?: initialItem
         detail = full
         val cid = full.cid
@@ -731,21 +1008,53 @@ private fun PiliVideoDetailScreen(
         if (full.aid > 0L) {
             comments = runCatching { api.fetchComments(full.aid) }.getOrDefault(emptyList())
         }
+        if (settingsSnapshot.sponsorBlockEnabled && full.bvid.isNotBlank()) {
+            sponsorSegments = runCatching { api.fetchSponsorSegments(full.bvid) }.getOrDefault(emptyList())
+        }
         loading = false
     }
 
-    LaunchedEffect(danmaku, showDanmaku, streamUrl) {
-        if (!showDanmaku || danmaku.isEmpty()) return@LaunchedEffect
+    // Danmaku playback clock + SponsorBlock auto-skip monitor
+    LaunchedEffect(danmaku, showDanmaku, streamUrl, localCachedPath, sponsorSegments) {
         while (true) {
-            delay(50)
+            delay(100)
             val vv = videoViewRef
-            playbackSec = if (vv != null && vv.isPlaying) {
-                vv.currentPosition / 1000f
-            } else {
-                playbackSec + 0.05f
+            if (vv != null && vv.isPlaying) {
+                val sec = vv.currentPosition / 1000f
+                playbackSec = sec
+                if (settingsSnapshot.sponsorBlockEnabled && sponsorSegments.isNotEmpty()) {
+                    val hit = sponsorSegments.firstOrNull { seg ->
+                        sec >= seg.startSec && sec < seg.endSec - 0.5f && seg.uuid !in skippedSegmentIds
+                    }
+                    if (hit != null) {
+                        skippedSegmentIds.add(hit.uuid)
+                        runCatching { vv.seekTo((hit.endSec * 1000f).toInt()) }
+                        sponsorNotice = "SponsorBlock 已空降跳过${hit.label} (${hit.startSec.toInt()}s → ${hit.endSec.toInt()}s)"
+                    }
+                }
+            } else if (showDanmaku && danmaku.isNotEmpty()) {
+                playbackSec += 0.1f
             }
         }
     }
+
+    // Sleep timer countdown ticker
+    LaunchedEffect(sleepTimerMode) {
+        if (sleepTimerMode == PiliSleepTimerMode.Off || sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
+            sleepRemainingSec = 0
+            return@LaunchedEffect
+        }
+        sleepRemainingSec = sleepTimerMode.minutes * 60
+        while (sleepRemainingSec > 0) {
+            delay(1000)
+            sleepRemainingSec -= 1
+        }
+        runCatching { videoViewRef?.pause() }
+        shareFeedback = "睡眠定时已到期，已自动暂停播放"
+        sleepTimerMode = PiliSleepTimerMode.Off
+    }
+
+    val effectivePlaybackSource = localCachedPath ?: streamUrl
 
     Column(
         modifier = Modifier
@@ -787,19 +1096,29 @@ private fun PiliVideoDetailScreen(
         ) {
             when {
                 loading -> CircularProgressIndicator(color = Color.White)
-                !streamUrl.isNullOrBlank() -> {
+                !effectivePlaybackSource.isNullOrBlank() -> {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             VideoView(ctx).apply {
-                                val headers = mapOf(
-                                    "Referer" to "https://www.bilibili.com/",
-                                    "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
-                                )
                                 setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
-                                setVideoURI(Uri.parse(streamUrl), headers)
+                                if (localCachedPath != null) {
+                                    setVideoPath(localCachedPath)
+                                } else {
+                                    val headers = mapOf(
+                                        "Referer" to "https://www.bilibili.com/",
+                                        "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
+                                    )
+                                    setVideoURI(Uri.parse(streamUrl), headers)
+                                }
                                 setOnPreparedListener {
                                     if (settingsSnapshot.autoPlay) start()
+                                }
+                                setOnCompletionListener {
+                                    if (sleepTimerMode == PiliSleepTimerMode.EndOfVideo) {
+                                        sleepTimerMode = PiliSleepTimerMode.Off
+                                        shareFeedback = "本集已播完，睡眠定时已生效"
+                                    }
                                 }
                                 videoViewRef = this
                             }
@@ -859,31 +1178,126 @@ private fun PiliVideoDetailScreen(
                     }
                 }
             }
+
+            if (localCachedPath != null) {
+                Text(
+                    text = "离线缓存播放",
+                    style = type.caption,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = PyDim.pagePadding, vertical = 8.dp),
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = PyDim.pagePadding, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PyFilterPill(
-                label = if (showDanmaku) "弹幕开 (${danmaku.size})" else "弹幕关",
-                selected = showDanmaku,
-                onClick = { showDanmaku = !showDanmaku },
-            )
-            PyFilterPill(
-                label = if (isExpandedPlayer) "收起大屏" else "大屏播放",
-                selected = isExpandedPlayer,
-                onClick = { isExpandedPlayer = !isExpandedPlayer },
-            )
-            PyFilterPill(
-                label = "分享到微信",
-                selected = false,
-                onClick = { showShareDialog = true },
-            )
+            item {
+                PyFilterPill(
+                    label = if (showDanmaku) "弹幕开 (${danmaku.size})" else "弹幕关",
+                    selected = showDanmaku,
+                    onClick = { showDanmaku = !showDanmaku },
+                )
+            }
+            item {
+                PyFilterPill(
+                    label = if (isExpandedPlayer) "收起大屏" else "大屏播放",
+                    selected = isExpandedPlayer,
+                    onClick = { isExpandedPlayer = !isExpandedPlayer },
+                )
+            }
+            item {
+                val timerLabel = when {
+                    sleepTimerMode == PiliSleepTimerMode.EndOfVideo -> "定时：播完本集"
+                    sleepRemainingSec > 0 -> "定时 ${sleepRemainingSec / 60}:${"%02d".format(sleepRemainingSec % 60)}"
+                    else -> "睡眠定时"
+                }
+                PyFilterPill(
+                    label = timerLabel,
+                    selected = sleepTimerMode != PiliSleepTimerMode.Off,
+                    onClick = { showSleepDialog = true },
+                )
+            }
+            item {
+                val cacheLabel = when {
+                    localCachedPath != null || cacheEntry?.isCompleted == true -> "已离线缓存"
+                    cacheEntry?.status == "downloading" -> "缓存 ${(cacheEntry!!.progress * 100).toInt()}%"
+                    else -> "离线缓存"
+                }
+                PyFilterPill(
+                    label = cacheLabel,
+                    selected = localCachedPath != null || cacheEntry?.status == "downloading",
+                    onClick = {
+                        val url = streamUrl
+                        if (localCachedPath != null) {
+                            shareFeedback = "该视频已在本地离线缓存中"
+                        } else if (cacheEntry?.status == "downloading") {
+                            cacheStore.cancelDownload(detail.bvid)
+                            shareFeedback = "已暂停缓存（支持断点续传）"
+                        } else if (url.isNullOrBlank()) {
+                            shareFeedback = "当前视频暂无直链可缓存"
+                        } else {
+                            shareFeedback = "开始离线缓存（支持 Range 断点续传）…"
+                            scope.launch {
+                                cacheStore.downloadWithRangeResume(
+                                    item = detail,
+                                    playUrl = url,
+                                    cookieHeader = api.cookieHeader,
+                                    onProgress = { progressEntry ->
+                                        cacheEntry = progressEntry
+                                        if (progressEntry.isCompleted) {
+                                            localCachedPath = progressEntry.localPath
+                                            shareFeedback = "离线缓存完成，下次将自动本地播放"
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+            item {
+                PyFilterPill(
+                    label = if (activeDlnaDevice != null) "已投屏" else "DLNA 投屏",
+                    selected = activeDlnaDevice != null,
+                    onClick = {
+                        showDlnaDialog = true
+                        if (dlnaDevices.isEmpty() && !dlnaScanning) {
+                            scope.launch {
+                                dlnaScanning = true
+                                dlnaStatus = "正在局域网搜索 DLNA / UPnP 电视设备…"
+                                dlnaDevices = PiliDlnaCaster.discoverDevices()
+                                dlnaScanning = false
+                                dlnaStatus = if (dlnaDevices.isEmpty()) "未发现局域网 DLNA 设备，请确认在同一 Wi-Fi 下" else "发现 ${dlnaDevices.size} 台投屏设备"
+                            }
+                        }
+                    },
+                )
+            }
+            item {
+                PyFilterPill(
+                    label = "分享到微信",
+                    selected = false,
+                    onClick = { showShareDialog = true },
+                )
+            }
         }
 
+        sponsorNotice?.let { notice ->
+            Text(
+                text = notice,
+                style = type.footnote,
+                color = colors.tintBlue,
+                modifier = Modifier.padding(horizontal = PyDim.pagePadding, vertical = 3.dp),
+            )
+        }
         shareFeedback?.let {
             Text(
                 text = it,
@@ -933,6 +1347,110 @@ private fun PiliVideoDetailScreen(
                                 Text(c.message, style = type.body, color = colors.primaryText)
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSleepDialog) {
+        PyDialog(
+            onDismiss = { showSleepDialog = false },
+            title = "睡眠定时自动暂停",
+            closeLabel = "关闭",
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PiliSleepTimerMode.entries.forEach { mode ->
+                    PyFilterPill(
+                        label = mode.label,
+                        selected = sleepTimerMode == mode,
+                        onClick = {
+                            sleepTimerMode = mode
+                            showSleepDialog = false
+                            shareFeedback = if (mode == PiliSleepTimerMode.Off) "已关闭睡眠定时" else "已设置睡眠定时：${mode.label}"
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showDlnaDialog) {
+        PyDialog(
+            onDismiss = { showDlnaDialog = false },
+            title = "局域网 DLNA 投屏",
+            closeLabel = "关闭",
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                dlnaStatus?.let {
+                    Text(it, style = type.footnote, color = colors.secondaryText)
+                }
+                if (dlnaScanning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = colors.accent)
+                }
+                dlnaDevices.forEachIndexed { idx, device ->
+                    if (idx > 0) PyRowDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val castUrl = streamUrl
+                                if (castUrl.isNullOrBlank()) {
+                                    dlnaStatus = "当前视频暂无可投屏直链"
+                                    return@clickable
+                                }
+                                scope.launch {
+                                    dlnaStatus = "正在投屏到 ${device.friendlyName}…"
+                                    PiliDlnaCaster.castMedia(device, castUrl, detail.title)
+                                        .onSuccess {
+                                            activeDlnaDevice = device
+                                            dlnaStatus = "已投屏至 ${device.friendlyName}"
+                                            shareFeedback = "正在通过 DLNA 投屏至 ${device.friendlyName}"
+                                        }
+                                        .onFailure { err ->
+                                            dlnaStatus = "投屏失败：${err.message ?: "设备无响应"}"
+                                        }
+                                }
+                            }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(device.friendlyName, style = type.body, color = colors.primaryText)
+                            Text(device.location, style = type.caption, color = colors.tertiaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(PyIcons.devices, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PySecondaryButton(
+                        text = "重新扫描",
+                        onClick = {
+                            scope.launch {
+                                dlnaScanning = true
+                                dlnaStatus = "正在搜索局域网 DLNA 设备…"
+                                dlnaDevices = PiliDlnaCaster.discoverDevices()
+                                dlnaScanning = false
+                                dlnaStatus = if (dlnaDevices.isEmpty()) "未发现局域网 DLNA 设备" else "发现 ${dlnaDevices.size} 台设备"
+                            }
+                        },
+                        enabled = !dlnaScanning,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (activeDlnaDevice != null) {
+                        PySecondaryButton(
+                            text = "停止投屏",
+                            onClick = {
+                                val dev = activeDlnaDevice ?: return@PySecondaryButton
+                                scope.launch {
+                                    PiliDlnaCaster.stopPlayback(dev)
+                                    activeDlnaDevice = null
+                                    dlnaStatus = "已停止投屏"
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
@@ -1000,4 +1518,11 @@ private fun formatVideoDuration(sec: Int): String {
     val m = sec / 60
     val s = sec % 60
     return String.format("%d:%02d", m, s)
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes >= 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format("%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }

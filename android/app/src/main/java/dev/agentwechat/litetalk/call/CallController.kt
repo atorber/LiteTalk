@@ -80,6 +80,7 @@ internal class CallController(
 
     private val audioEngine = CallAudioEngine(context)
     private val videoEngine = CallVideoEngine(context)
+    private val ringbackPlayer = CallRingbackPlayer(context)
     private val secureRandom = SecureRandom()
 
     private var pollJob: Job? = null
@@ -90,6 +91,45 @@ internal class CallController(
     private var videoAttached = false
     private var pendingRemoteSurface: Surface? = null
     private var pendingLocalSurface: Surface? = null
+
+    init {
+        LiteTalkTelecomBridge.ensurePhoneAccountRegistered(context)
+        LiteTalkTelecomBridge.listener = object : TelecomCallListener {
+            override fun onTelecomAnswer(callId: String) {
+                if (session?.id == callId && session?.phase == CallPhase.Incoming) {
+                    answerIncomingCall()
+                }
+            }
+
+            override fun onTelecomReject(callId: String) {
+                if (session?.id == callId && session?.phase == CallPhase.Incoming) {
+                    declineIncomingCall()
+                }
+            }
+
+            override fun onTelecomDisconnect(callId: String) {
+                if (session?.id == callId && hasLiveCall) {
+                    hangUp()
+                }
+            }
+
+            override fun onTelecomMuteChanged(callId: String, muted: Boolean) {
+                val cur = session ?: return
+                if (cur.id == callId && cur.isMuted != muted) {
+                    audioEngine.setMuted(muted)
+                    session = cur.copy(isMuted = muted)
+                }
+            }
+
+            override fun onTelecomSpeakerChanged(callId: String, speaker: Boolean) {
+                val cur = session ?: return
+                if (cur.id == callId && cur.isSpeakerOn != speaker) {
+                    audioEngine.setSpeakerphone(speaker)
+                    session = cur.copy(isSpeakerOn = speaker)
+                }
+            }
+        }
+    }
 
     val hasLiveCall: Boolean
         get() {
@@ -125,6 +165,8 @@ internal class CallController(
         )
         audioAttached = false
         videoAttached = false
+        ringbackPlayer.startOutgoingRingback(useSpeaker = video)
+        LiteTalkTelecomBridge.reportOutgoingCall(context, callId, peerName.ifBlank { peerId }, video)
 
         scope.launch {
             val reply = runCatching {
@@ -165,6 +207,7 @@ internal class CallController(
         )
         audioAttached = false
         videoAttached = false
+        LiteTalkTelecomBridge.reportIncomingCall(context, callId, callerName.ifBlank { callerId }, video)
         NotificationCenter.postIncomingCallNotification(
             context = context,
             callId = callId,
@@ -207,6 +250,8 @@ internal class CallController(
         )
         audioAttached = false
         videoAttached = false
+        ringbackPlayer.startOutgoingRingback(useSpeaker = true)
+        LiteTalkTelecomBridge.reportOutgoingCall(context, callId, groupName.ifBlank { groupId }, video)
 
         scope.launch {
             val reply = runCatching {
@@ -430,6 +475,7 @@ internal class CallController(
             return
         }
         val callId = current.id
+        LiteTalkTelecomBridge.markEnded(callId, localHangup = true)
         stopMediaAndJobs()
         session = current.copy(phase = CallPhase.Ended, statusText = "通话已结束", isMinimized = false)
         scope.launch {
@@ -546,6 +592,7 @@ internal class CallController(
 
         when (phaseRaw) {
             "connecting" -> {
+                ringbackPlayer.stopOutgoingRingback()
                 session = current.copy(
                     phase = CallPhase.Connecting,
                     statusText = "正在连接…",
@@ -560,6 +607,8 @@ internal class CallController(
                 )
             }
             "ready" -> {
+                ringbackPlayer.stopOutgoingRingback()
+                LiteTalkTelecomBridge.markActive(current.id)
                 val becameActive = current.phase != CallPhase.Active
                 session = current.copy(
                     phase = CallPhase.Active,
@@ -657,6 +706,7 @@ internal class CallController(
         val current = session ?: return
         val callId = current.id
         NotificationCenter.cancelCallNotification(context, callId)
+        LiteTalkTelecomBridge.markEnded(callId, localHangup = false)
         stopMediaAndJobs()
         session = current.copy(
             phase = CallPhase.Ended,
@@ -673,6 +723,7 @@ internal class CallController(
     }
 
     private fun stopMediaAndJobs() {
+        ringbackPlayer.stopOutgoingRingback()
         pollJob?.cancel()
         pollJob = null
         timerJob?.cancel()
@@ -689,6 +740,9 @@ internal class CallController(
     }
 
     override fun close() {
+        session?.id?.let { LiteTalkTelecomBridge.markEnded(it, localHangup = true) }
+        LiteTalkTelecomBridge.listener = null
+        ringbackPlayer.close()
         stopMediaAndJobs()
     }
 
