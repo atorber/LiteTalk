@@ -53,6 +53,47 @@ internal object BoundedRemoteImages {
     }
 
     /**
+     * Single HTTP response snapshot consumed by [fetchBoundedWithFetcher].
+     * A redirect only carries [code] + [location]; a success response carries
+     * bounded [bytes].
+     */
+    internal data class BoundedFetchResponse(
+        val code: Int,
+        val location: String? = null,
+        val bytes: ByteArray? = null,
+    )
+
+    /**
+     * Follow HTTP redirects manually with a testable fetcher callback: the
+     * initial URL and every `Location` hop must remain HTTPS with a valid host,
+     * at most [MAX_REDIRECT_HOPS] redirects are followed, and the body must fit
+     * within [maxBytes]. `fetcher` is used by production with
+     * `HttpURLConnection` (redirects disabled) and by host tests with fakes.
+     */
+    fun fetchBoundedWithFetcher(
+        initialUrl: String,
+        maxBytes: Int,
+        fetcher: (String) -> BoundedFetchResponse?,
+    ): ByteArray? {
+        if (maxBytes <= 0) return null
+        var current = httpsUrl(initialUrl) ?: return null
+        var hops = 0
+        while (true) {
+            val response = fetcher(current) ?: return null
+            if (response.code in 300..399 && response.code != 304) {
+                if (hops >= MAX_REDIRECT_HOPS) return null
+                current = redirectTarget(current, response.location) ?: return null
+                hops++
+                continue
+            }
+            if (response.code !in 200..299) return null
+            val bytes = response.bytes ?: return null
+            if (bytes.isEmpty() || bytes.size > maxBytes) return null
+            return bytes
+        }
+    }
+
+    /**
      * Largest power-of-two sample such that the decoded longest edge is at most
      * [maxEdge]. Invalid inputs return 1 (decode without sampling).
      */

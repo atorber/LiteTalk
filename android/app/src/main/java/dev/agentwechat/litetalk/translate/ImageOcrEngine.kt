@@ -145,7 +145,7 @@ internal object OcrBitmapLoader {
             rotated
         } catch (_: OutOfMemoryError) {
             runCatching { if (!source.isRecycled) source.recycle() }
-            throw IllegalStateException("图片方向矫正失败（内存不足），请压缩图片后重试。")
+            throw IllegalStateException(OcrExifFailure.OOM_MESSAGE)
         }
     }
 }
@@ -175,73 +175,36 @@ internal class MlKitChineseImageOcrEngine(
                 )
             }
 
-            val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-            fun closeRecognizerOnce() {
-                if (closed.compareAndSet(false, true)) {
-                    runCatching { recognizer.close() }
-                }
-            }
-
-            try {
-                withTimeout(timeoutMs) {
-                    suspendCancellableCoroutine { cont ->
-                        val input = InputImage.fromBitmap(bitmap, 0)
-                        // Closing the recognizer cancels/aborts the in-flight ML Kit
-                        // task when the coroutine times out or is cancelled.
-                        cont.invokeOnCancellation { closeRecognizerOnce() }
-                        recognizer.process(input)
-                            .addOnSuccessListener { visionText ->
-                                if (!cont.isActive) return@addOnSuccessListener
-                                val lines = visionText.textBlocks
-                                    .flatMap { it.lines }
-                                    .map { it.text.trim() }
-                                    .filter { it.isNotEmpty() }
-                                val joined = if (lines.isNotEmpty()) {
-                                    lines.joinToString("\n")
-                                } else {
-                                    visionText.text.trim()
-                                }
-                                if (joined.isBlank()) {
-                                    cont.resume(OcrRecognitionResult.Empty)
-                                } else {
-                                    cont.resume(
-                                        OcrRecognitionResult.Recognized(
-                                            text = joined,
-                                            lineCount = lines.size.coerceAtLeast(1),
-                                            engineName = ENGINE_NAME,
-                                        ),
-                                    )
-                                }
-                            }
-                            .addOnFailureListener { err ->
-                                if (!cont.isActive) return@addOnFailureListener
-                                val msg = err.message?.takeIf { it.isNotBlank() } ?: "文字识别失败，请稍后重试。"
-                                if (msg.contains("model", ignoreCase = true) ||
-                                    msg.contains("unavailable", ignoreCase = true) ||
-                                    msg.contains("not found", ignoreCase = true)
-                                ) {
-                                    cont.resume(OcrRecognitionResult.Unavailable("端侧 OCR 模型不可用：$msg"))
-                                } else {
-                                    cont.resume(OcrRecognitionResult.Failed("文字识别失败：$msg"))
-                                }
-                            }
-                            .addOnCanceledListener {
-                                if (cont.isActive) {
-                                    cont.resume(OcrRecognitionResult.Failed("已取消文字识别。"))
-                                }
-                            }
+            OcrTaskRunner.await(
+                timeoutMs = timeoutMs,
+                close = { runCatching { recognizer.close() } },
+            ) { onSuccess, onFailure, onCanceled ->
+                val input = InputImage.fromBitmap(bitmap, 0)
+                recognizer.process(input)
+                    .addOnSuccessListener { visionText ->
+                        val lines = visionText.textBlocks
+                            .flatMap { it.lines }
+                            .map { it.text.trim() }
+                            .filter { it.isNotEmpty() }
+                        val joined = if (lines.isNotEmpty()) {
+                            lines.joinToString("\n")
+                        } else {
+                            visionText.text.trim()
+                        }
+                        if (joined.isBlank()) {
+                            onSuccess(OcrRecognitionResult.Empty)
+                        } else {
+                            onSuccess(
+                                OcrRecognitionResult.Recognized(
+                                    text = joined,
+                                    lineCount = lines.size.coerceAtLeast(1),
+                                    engineName = ENGINE_NAME,
+                                ),
+                            )
+                        }
                     }
-                }
-            } catch (_: TimeoutCancellationException) {
-                OcrRecognitionResult.Failed("图片文字识别超时，请重试或选择更清晰的图片。")
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (e: LinkageError) {
-                OcrRecognitionResult.Unavailable("端侧 OCR 原生库加载失败（${e.javaClass.simpleName}）。")
-            } catch (e: Exception) {
-                OcrRecognitionResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。")
-            } finally {
-                closeRecognizerOnce()
+                    .addOnFailureListener { err -> onFailure(err) }
+                    .addOnCanceledListener { onCanceled() }
             }
         }
     }

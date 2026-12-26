@@ -1,5 +1,12 @@
 package dev.agentwechat.litetalk.translate
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+
 /*
  * 端侧图片 OCR 与「识别 -> 一键翻译」状态机及图像降采样数学（纯 Kotlin，零 android.* 依赖，
  * 便于宿主 JVM 单测覆盖所有边界与状态流转）。
@@ -399,5 +406,70 @@ internal object ChatImageOcrPolicy {
             empty = result is OcrRecognitionResult.Empty ||
                 (result is OcrRecognitionResult.Recognized && result.text.isBlank()),
         )
+    }
+}
+
+/** EXIF 方向矫正 OOM 的显式失败文案（供加载器转为可见错误）。 */
+internal object OcrExifFailure {
+    const val OOM_MESSAGE = "图片方向矫正失败（内存不足），请压缩图片后重试。"
+}
+
+/**
+ * Shared timeout/cancellation runner for a callback-style OCR task (ML Kit
+ * `Task` in production, fake callbacks in host tests). It guarantees:
+ * - timeout/cancellation closes the recognizer exactly once;
+ * - late success/failure/canceled callbacks after cancellation are ignored;
+ * - model/unavailable failures are classified as honest Unavailable.
+ */
+internal object OcrTaskRunner {
+    suspend fun await(
+        timeoutMs: Long,
+        close: () -> Unit,
+        start: (
+            onSuccess: (OcrRecognitionResult) -> Unit,
+            onFailure: (Throwable) -> Unit,
+            onCanceled: () -> Unit,
+        ) -> Unit,
+    ): OcrRecognitionResult {
+        val closed = AtomicBoolean(false)
+        fun closeOnce() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { close() }
+            }
+        }
+        return try {
+            withTimeout(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    cont.invokeOnCancellation { closeOnce() }
+                    start(
+                        { result -> if (cont.isActive) cont.resume(result) },
+                        { err -> if (cont.isActive) cont.resume(classifyFailure(err)) },
+                        { if (cont.isActive) cont.resume(OcrRecognitionResult.Failed("已取消文字识别。")) },
+                    )
+                }
+            }
+        } catch (_: TimeoutCancellationException) {
+            OcrRecognitionResult.Failed("图片文字识别超时，请重试或选择更清晰的图片。")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: LinkageError) {
+            OcrRecognitionResult.Unavailable("端侧 OCR 原生库加载失败（${e.javaClass.simpleName}）。")
+        } catch (e: Exception) {
+            OcrRecognitionResult.Failed(e.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。")
+        } finally {
+            closeOnce()
+        }
+    }
+
+    fun classifyFailure(err: Throwable): OcrRecognitionResult {
+        val msg = err.message?.takeIf { it.isNotBlank() } ?: "文字识别失败，请稍后重试。"
+        return if (msg.contains("model", ignoreCase = true) ||
+            msg.contains("unavailable", ignoreCase = true) ||
+            msg.contains("not found", ignoreCase = true)
+        ) {
+            OcrRecognitionResult.Unavailable("端侧 OCR 模型不可用：$msg")
+        } else {
+            OcrRecognitionResult.Failed("文字识别失败：$msg")
+        }
     }
 }

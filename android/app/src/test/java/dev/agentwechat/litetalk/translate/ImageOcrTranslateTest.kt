@@ -1,6 +1,8 @@
 package dev.agentwechat.litetalk.translate
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -268,5 +270,59 @@ class ImageOcrTranslateTest {
         )
         assertTrue(qrOnly is ChatImageOcrOutcome.Ready)
         assertTrue((qrOnly as ChatImageOcrOutcome.Ready).text.contains("https://qr.example"))
+    }
+
+    @Test
+    fun ocrTaskRunnerClosesRecognizerOnceOnTimeoutCancellationAndLateCallbacks() = runBlocking {
+        // Timeout: task never completes -> failed with timeout message and close once.
+        var closes = 0
+        val timedOut = OcrTaskRunner.await(timeoutMs = 30, close = { closes++ }) { _, _, _ -> }
+        assertTrue(timedOut is OcrRecognitionResult.Failed)
+        assertTrue((timedOut as OcrRecognitionResult.Failed).message.contains("超时"))
+        assertEquals(1, closes)
+
+        // Immediate success maps through and closes once.
+        closes = 0
+        val ok = OcrTaskRunner.await(timeoutMs = 1_000, close = { closes++ }) { onSuccess, _, _ ->
+            onSuccess(OcrRecognitionResult.Recognized("ocr", 1, "ML Kit"))
+        }
+        assertTrue(ok is OcrRecognitionResult.Recognized)
+        assertEquals("ocr", (ok as OcrRecognitionResult.Recognized).text)
+        assertEquals(1, closes)
+
+        // Model/unavailable failure is classified honestly.
+        closes = 0
+        val unavailable = OcrTaskRunner.await(timeoutMs = 1_000, close = { closes++ }) { _, onFailure, _ ->
+            onFailure(RuntimeException("model missing"))
+        }
+        assertTrue(unavailable is OcrRecognitionResult.Unavailable)
+        assertTrue((unavailable as OcrRecognitionResult.Unavailable).reason.contains("模型"))
+        assertEquals(1, closes)
+
+        // Task-reported cancellation maps to a failed result and closes once.
+        closes = 0
+        val canceled = OcrTaskRunner.await(timeoutMs = 1_000, close = { closes++ }) { _, _, onCanceled ->
+            onCanceled()
+        }
+        assertTrue(canceled is OcrRecognitionResult.Failed)
+        assertTrue((canceled as OcrRecognitionResult.Failed).message.contains("取消"))
+        assertEquals(1, closes)
+
+        // Coroutine cancellation (new request/panel leave) closes once and rethrows.
+        closes = 0
+        val job = launch {
+            OcrTaskRunner.await(timeoutMs = 10_000, close = { closes++ }) { _, _, _ -> }
+        }
+        yield()
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(1, closes)
+    }
+
+    @Test
+    fun exifOomHasExplicitObservableFailureMessage() {
+        assertTrue(OcrExifFailure.OOM_MESSAGE.contains("方向矫正失败"))
+        assertTrue(OcrExifFailure.OOM_MESSAGE.contains("内存不足"))
     }
 }

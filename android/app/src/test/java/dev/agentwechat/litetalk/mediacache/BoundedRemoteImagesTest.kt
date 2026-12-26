@@ -89,6 +89,60 @@ class BoundedRemoteImagesTest {
         assertNull(BoundedRemoteImages.redirectTarget(current, null))
     }
 
+    @Test fun fetchBoundedWithFetcherFollowsHttpsRedirectsAndRejectsDowngradesAndSchemes() {
+        val requested = mutableListOf<String>()
+        fun redirect(code: Int, location: String?, nextUrl: String, body: ByteArray) =
+            BoundedRemoteImages.fetchBoundedWithFetcher(
+                initialUrl = "https://cdn.example/start.jpg",
+                maxBytes = 16,
+            ) { url ->
+                requested.add(url)
+                when (url) {
+                    "https://cdn.example/start.jpg" ->
+                        BoundedRemoteImages.BoundedFetchResponse(code, location = location)
+                    nextUrl -> BoundedRemoteImages.BoundedFetchResponse(200, bytes = body)
+                    else -> null
+                }
+            }
+
+        // 301/302 https -> https allowed, including a relative Location.
+        assertEquals("ok", String(redirect(301, "https://cdn2.example/a.jpg", "https://cdn2.example/a.jpg", "ok".toByteArray())!!))
+        assertEquals("ok", String(redirect(302, "https://cdn2.example/a.jpg", "https://cdn2.example/a.jpg", "ok".toByteArray())!!))
+        assertEquals("ok", String(redirect(302, "/hop.jpg", "https://cdn.example/hop.jpg", "ok".toByteArray())!!))
+        assertTrue(requested.contains("https://cdn.example/hop.jpg"))
+
+        // https -> http downgrade is rejected and the http URL is never fetched.
+        requested.clear()
+        assertNull(redirect(302, "http://cdn.example/plain.jpg", "http://cdn.example/plain.jpg", "bad".toByteArray()))
+        assertEquals(listOf("https://cdn.example/start.jpg"), requested)
+
+        // Non-http(s) schemes and missing Location are rejected.
+        assertNull(redirect(302, "ftp://cdn.example/a.jpg", "ftp://cdn.example/a.jpg", "bad".toByteArray()))
+        assertNull(redirect(302, "file:///etc/passwd", "file:///etc/passwd", "bad".toByteArray()))
+        assertNull(redirect(302, "", "", "bad".toByteArray()))
+        assertNull(redirect(302, null, "", "bad".toByteArray()))
+
+        // Redirect hop limit: MAX_REDIRECT_HOPS redirects allowed, one more fails.
+        var hops = 0
+        val hopLimited = BoundedRemoteImages.fetchBoundedWithFetcher(
+            initialUrl = "https://cdn.example/loop",
+            maxBytes = 16,
+        ) { _ ->
+            hops++
+            BoundedRemoteImages.BoundedFetchResponse(302, location = "/loop")
+        }
+        assertNull(hopLimited)
+        assertEquals(BoundedRemoteImages.MAX_REDIRECT_HOPS + 1, hops)
+
+        // Initial non-https or oversize body never reaches the fetcher.
+        var calls = 0
+        assertNull(BoundedRemoteImages.fetchBoundedWithFetcher("http://cdn.example/a", 16) { calls++; null })
+        assertEquals(0, calls)
+        assertNull(BoundedRemoteImages.fetchBoundedWithFetcher("https://cdn.example/big", 4) {
+            BoundedRemoteImages.BoundedFetchResponse(200, bytes = ByteArray(5))
+        })
+    }
+
     @Test fun readBounded_stopsReadingAfterCrossingCap() {
         var observed = 0
         val stream = object : InputStream() {

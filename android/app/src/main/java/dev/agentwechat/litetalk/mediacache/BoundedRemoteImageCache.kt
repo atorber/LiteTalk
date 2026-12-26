@@ -74,18 +74,13 @@ internal object BoundedRemoteImageCache {
         connectTimeoutMs: Int = BoundedRemoteImages.CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = BoundedRemoteImages.READ_TIMEOUT_MS,
     ): ByteArray? {
-        if (maxBytes <= 0) return null
-        var current = BoundedRemoteImages.httpsUrl(url) ?: return null
-        var hops = 0
-        while (true) {
+        return BoundedRemoteImages.fetchBoundedWithFetcher(url, maxBytes) { current ->
             val connection = try {
                 URL(current).openConnection() as? HttpURLConnection
             } catch (_: Exception) {
                 null
-            } ?: return null
-            var nextLocation: String? = null
-            var sawRedirect = false
-            val bytes = try {
+            } ?: return@fetchBoundedWithFetcher null
+            try {
                 connection.connectTimeout = connectTimeoutMs
                 connection.readTimeout = readTimeoutMs
                 connection.instanceFollowRedirects = false
@@ -94,15 +89,19 @@ internal object BoundedRemoteImageCache {
                 connection.setRequestProperty("User-Agent", userAgent)
                 val code = connection.responseCode
                 when {
-                    code in 300..399 && code != 304 -> {
-                        sawRedirect = true
-                        nextLocation = connection.getHeaderField("Location")
-                        null
-                    }
-                    code !in 200..299 -> null
-                    connection.contentLengthLong > maxBytes -> null
-                    else -> connection.inputStream.use { stream ->
-                        BoundedRemoteImages.readBounded(stream, maxBytes)
+                    code in 300..399 && code != 304 ->
+                        BoundedRemoteImages.BoundedFetchResponse(
+                            code = code,
+                            location = connection.getHeaderField("Location"),
+                        )
+                    code !in 200..299 -> BoundedRemoteImages.BoundedFetchResponse(code = code)
+                    connection.contentLengthLong > maxBytes ->
+                        BoundedRemoteImages.BoundedFetchResponse(code = code)
+                    else -> {
+                        val bytes = connection.inputStream.use { stream ->
+                            BoundedRemoteImages.readBounded(stream, maxBytes)
+                        }
+                        BoundedRemoteImages.BoundedFetchResponse(code = code, bytes = bytes)
                     }
                 }
             } catch (_: Exception) {
@@ -110,13 +109,6 @@ internal object BoundedRemoteImageCache {
             } finally {
                 connection.disconnect()
             }
-            if (sawRedirect) {
-                if (hops >= BoundedRemoteImages.MAX_REDIRECT_HOPS) return null
-                current = BoundedRemoteImages.redirectTarget(current, nextLocation) ?: return null
-                hops++
-                continue
-            }
-            return bytes
         }
     }
 
