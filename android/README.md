@@ -35,7 +35,7 @@ boxes remain unchecked; full iOS parity is not claimed.
   after fixing the inherited `dev2ios` `chat_migration.rs` test compile error
   (`MigrationCoordinator::default()`).
 - `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools ./gradlew testDebugUnitTest assembleDebug assembleRelease compileDebugAndroidTestKotlin`:
-  **BUILD SUCCESSFUL**; `TEST-*.xml` reports 107 files / **1,417 tests / 0
+  **BUILD SUCCESSFUL**; `TEST-*.xml` reports 107 files / **1,420 tests / 0
   failures / 0 errors / 0 skipped**; `androidTest` 50 files / 571 `@Test`
   compile (compiled only, not run on a device).
 - Debug APK: `app/build/outputs/apk/debug/app-debug.apk`, **99,635,359 bytes
@@ -45,8 +45,8 @@ boxes remain unchecked; full iOS parity is not claimed.
 - Scripts: `python3 ../android/scripts/check_feature_action_bindings.py` (OK),
   `python3 ../android/scripts/i18n_translations.py --check` (OK),
   `git diff --check` (clean).
-- Static counts at this HEAD: main Kotlin 339 files / 112,318 lines;
-  `androidTest` 50 files / 571 `@Test`; host `src/test` 106 files / 1,417 `@Test`.
+- Static counts at this HEAD: main Kotlin 339 files / 112,386 lines;
+  `androidTest` 50 files / 571 `@Test`; host `src/test` 106 files / 1,420 `@Test`.
   Track 1 removed the 0-reference legacy `calls/`、`payments/`、`notify/` packages
   and their tests.
 
@@ -111,7 +111,7 @@ How the 348 were run in the 2026-12-19 snapshot, and what that evidence does not
   payments, 2 rpc), 0 failed. Later snapshots: 2026-12-20 (34 suites / 351
   instrument tests, Rust 796) and 2026-12-21 M26 (61 suites / 734 instrument
   tests, host 1,395, Rust 796); the current integration branch host run is
-  811 Rust tests / 1,417 host unit tests, with no new device run.
+  811 Rust tests / 1,420 host unit tests, with no new device run.
 - One test source was corrected in this round: `ReadReceiptTest` passed
   positional arguments that landed in `ChatRow.delivery` after that field was
   added, so it now uses named arguments. No production code was changed for it.
@@ -184,8 +184,10 @@ Moments publish, payment, call, media download, migration or notification flow.
   explicit "改用远端识别" upload fallback) and Settings → 图片 OCR 与翻译
   (`TranslatePanel`, with back). Fixed OCR job-generation races, edit-during-
   translation overwrite, decoded-bitmap recycling on replace/clear/dispose/stale
-  loads, ML Kit recognizer close on cancellation/timeout, EXIF 5/7 transform
-  order and EXIF OOM explicit failure (matrix + androidTest bitmap coverage).
+  loads, ML Kit recognizer close on cancellation/timeout (`OcrTaskRunner`
+  fake-callback tests assert a single close and timeout/cancel results),
+  EXIF 5/7 transform order and EXIF OOM explicit failure contract (matrix +
+  androidTest bitmap coverage).
   Contributes ~13.0 MiB uncompressed on arm64-v8a (11,064,544 B native +
   2,490,310 B bundled models; 13,019,224 bytes / 12.42 MiB compressed in this
   APK). Remote `ocr_image`/`voice_transcribe` remain available.
@@ -224,8 +226,10 @@ Moments publish, payment, call, media download, migration or notification flow.
   safety relies on Rust holding its wake mutex across callback/removal. Build 144
   bounded remote image cache (default 24 MiB / 128 entries / 8 MiB per image)
   replaces emoji/official/topstory/avatar and `services/ServicesUi.kt` image
-  loading; redirects are followed manually hop-by-hop with HTTPS/host validation,
-  and bounded reads reject zero-read loops.
+  loading; redirects are followed manually hop-by-hop with HTTPS/host validation
+  (pure fetcher-driven unit tests cover 301/302 https→https, relative Location,
+  https→http rejection, non-HTTP schemes and hop-limit), and bounded reads
+  reject zero-read loops.
 - **CI workflow:** `.github/workflows/release-android-apk.yml` was added by Track
   1 and hardened in the second review round: read-only build job
   (`contents: read`, `persist-credentials: false`) separated from a
@@ -501,7 +505,7 @@ catalog/batch panels still need wiring, and no online mutation is verified.
 blocks input or sending.
 
 All three have request-construction/state coverage (Track 1–3 add more host
-tests: 1,417 host unit tests on this branch), but no online forward, favorite
+tests: 1,420 host unit tests on this branch), but no online forward, favorite
 mutation or typing delivery has been observed on a device.
 
 ## Roadmap
