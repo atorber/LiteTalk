@@ -66,7 +66,7 @@ internal object PiliSettingsRanges {
 internal object PiliSettingsCodec {
 
     private const val KEY_GESTURE = "pili_player_gesture"
-    private const val KEY_DEFAULT_QN = "pili_player_default_qn"
+    internal const val KEY_DEFAULT_QN = "pili_player_default_qn"
     private const val KEY_DATA_SAVER = "pili_player_data_saver"
     private const val KEY_DANMAKU_ENABLED = "pili_player_danmaku_enabled"
     private const val KEY_DANMAKU_OPACITY = "pili_player_danmaku_opacity"
@@ -129,4 +129,17 @@ internal object PiliSettingsCodec {
 
     /** 稳定小数串（避免科学计数法），供编解码 round-trip 比对。 */
     private fun Float.toStableString(): String = String.format(Locale.US, "%.6f", this).trimEnd('0').trimEnd('.')
+}
+
+/**
+ * Single source of truth for the new PiliPlus default quality: canonical
+ * `pili_player_default_qn` (codec range 16..120) wins over the legacy
+ * `default_qn` value, which is migrated on the next write. Missing values fall
+ * back to the codec default 80.
+ */
+internal object PiliDefaultQnResolver {
+    fun resolve(canonicalQn: Int?, legacyQn: Int?): Int =
+        canonicalQn?.let { PiliSettingsRanges.normalizeQn(it) }
+            ?: legacyQn?.let { PiliSettingsRanges.normalizeQn(it) }
+            ?: PiliSettingsRanges.normalizeQn(80)
 }

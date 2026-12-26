@@ -851,24 +851,48 @@ internal class PiliPlusApi(
     }
 
     private fun getJson(urlStr: String): JSONObject {
-        val conn = openConnection(urlStr)
-        return try {
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-            if (body.isBlank()) JSONObject() else JSONObject(body)
-        } finally {
-            conn.disconnect()
+        var currentUrl = urlStr
+        var includeCookie = true
+        var redirects = 0
+        while (true) {
+            val conn = openConnection(currentUrl, includeCookie)
+            val responseCode: Int
+            val body: String
+            try {
+                conn.instanceFollowRedirects = false
+                responseCode = conn.responseCode
+                if (responseCode in 300..399 && responseCode != 304) {
+                    val location = conn.getHeaderField("Location")
+                    val next = PiliSafeRedirect.next(
+                        currentUrl = currentUrl,
+                        location = location,
+                        hopsRemaining = PiliSafeRedirect.MAX_REDIRECTS - redirects,
+                    ) ?: return JSONObject()
+                    includeCookie = includeCookie && PiliSafeRedirect.isSameOrigin(currentUrl, next)
+                    currentUrl = next
+                    redirects++
+                    continue
+                }
+                val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
+                body = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            } finally {
+                conn.disconnect()
+            }
+            return if (body.isBlank()) JSONObject() else JSONObject(body)
         }
     }
 
-    private fun openConnection(urlStr: String): HttpURLConnection {
+    private fun openConnection(urlStr: String, includeCookie: Boolean = true): HttpURLConnection {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.connectTimeout = 10_000
         conn.readTimeout = 12_000
+        // Sensitive Cookie/Referer headers must not be auto-replayed across a
+        // protocol downgrade; getJson follows only validated HTTPS redirects.
+        conn.instanceFollowRedirects = false
         conn.setRequestProperty("User-Agent", USER_AGENT)
         conn.setRequestProperty("Referer", "https://www.bilibili.com/")
         val cookie = cookieHeader
-        if (cookie.isNotBlank()) {
+        if (includeCookie && cookie.isNotBlank()) {
             conn.setRequestProperty("Cookie", cookie)
         }
         return conn
@@ -913,5 +937,36 @@ internal class PiliPlusApi(
             37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
             22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
         )
+    }
+}
+
+/**
+ * Pure redirect policy for the legacy PiliPlus HTTP client:
+ * - only HTTPS targets are followed (https→http downgrade is refused);
+ * - host must be non-blank; relative locations resolve against the current URL;
+ * - cross-origin redirects are allowed only over HTTPS and callers must drop
+ *   session Cookie headers (see [isSameOrigin]).
+ */
+internal object PiliSafeRedirect {
+    const val MAX_REDIRECTS = 4
+
+    fun next(currentUrl: String, location: String?, hopsRemaining: Int): String? {
+        if (hopsRemaining <= 0) return null
+        val raw = location.orEmpty()
+        if (raw.isEmpty() || raw.any { it.isISOControl() || it.isWhitespace() }) return null
+        val resolved = runCatching { URL(URL(currentUrl), raw) }.getOrNull() ?: return null
+        if (!resolved.protocol.equals("https", ignoreCase = true)) return null
+        if (resolved.host.isNullOrBlank()) return null
+        if (resolved.userInfo != null) return null
+        return resolved.toString()
+    }
+
+    fun isSameOrigin(currentUrl: String, nextUrl: String): Boolean {
+        val current = runCatching { URL(currentUrl) }.getOrNull() ?: return false
+        val next = runCatching { URL(nextUrl) }.getOrNull() ?: return false
+        fun effectivePort(url: URL): Int = if (url.port > 0) url.port else url.defaultPort
+        return current.protocol.equals(next.protocol, ignoreCase = true) &&
+            current.host.equals(next.host, ignoreCase = true) &&
+            effectivePort(current) == effectivePort(next)
     }
 }

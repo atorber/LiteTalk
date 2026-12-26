@@ -97,4 +97,22 @@ class PiliSettingsStoreTest {
         assertEquals(32, PiliPlayUrl.effectiveQuality(defaultQn = 80, dataSaver = true))
         assertEquals(80, PiliPlayUrl.effectiveQuality(defaultQn = 80, dataSaver = false))
     }
+
+    @Test
+    fun defaultQualityUsesCanonicalCodecKeyAndMigratesLegacyKey() {
+        // Canonical pili_player_default_qn wins and accepts the full codec range.
+        assertEquals(120, PiliDefaultQnResolver.resolve(canonicalQn = 120, legacyQn = 32))
+        assertEquals(80, PiliDefaultQnResolver.resolve(canonicalQn = 999, legacyQn = 32))
+        // Legacy default_qn only supplies a fallback when canonical is absent.
+        assertEquals(32, PiliDefaultQnResolver.resolve(canonicalQn = null, legacyQn = 32))
+        assertEquals(64, PiliDefaultQnResolver.resolve(canonicalQn = null, legacyQn = 64))
+        assertEquals(80, PiliDefaultQnResolver.resolve(canonicalQn = null, legacyQn = null))
+        assertEquals(80, PiliDefaultQnResolver.resolve(canonicalQn = null, legacyQn = 999))
+        assertEquals(listOf(80, 64, 32), piliQualityChoices)
+    }
+
+    @Test
+    fun mediaDataSourceRefusesCrossProtocolRedirectsForCookieHeaders() {
+        assertFalse(PiliMedia3.ALLOW_CROSS_PROTOCOL_REDIRECTS)
+    }
 }

@@ -157,6 +157,8 @@ internal object PiliMedia3Planner {
 }
 
 internal object PiliMedia3 {
+    /** Session Cookie/Referer headers must never be replayed over an https→http downgrade. */
+    internal const val ALLOW_CROSS_PROTOCOL_REDIRECTS = false
 
     /** 带自定义请求头（Referer / Cookie / UA）的 HTTP 数据源工厂。 */
     fun httpFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory {
@@ -170,7 +172,10 @@ internal object PiliMedia3 {
             .setUserAgent(ua)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
-            .setAllowCrossProtocolRedirects(true)
+            // Never downgrade https->http while replaying Cookie/Referer headers.
+            // Cross-protocol redirects stay disabled (Media3 default) so session
+            // credentials cannot leak in cleartext on a CDN redirect.
+            .setAllowCrossProtocolRedirects(ALLOW_CROSS_PROTOCOL_REDIRECTS)
             .apply { if (props.isNotEmpty()) setDefaultRequestProperties(props) }
     }
 

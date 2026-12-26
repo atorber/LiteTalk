@@ -15,6 +15,7 @@ internal object BoundedRemoteImages {
     const val CONNECT_TIMEOUT_MS = 8_000
     const val READ_TIMEOUT_MS = 10_000
     const val MAX_CONSECUTIVE_ZERO_READS = 64
+    const val MAX_REDIRECT_HOPS = 5
 
     /**
      * Only https with a non-empty host is fetchable. With [upgradeHttp], a plain
@@ -32,6 +33,23 @@ internal object BoundedRemoteImages {
         if (scheme == "https") return text
         if (scheme == "http" && upgradeHttp) return "https" + text.substring(4)
         return null
+    }
+
+    /**
+     * Resolve one redirect hop against [currentUrl]. Every hop must stay HTTPS
+     * with a non-empty host and no user-info; relative locations are allowed.
+     * Returns null for blank/control/whitespace locations, https→http downgrade,
+     * missing hosts, or non-standard/blocked targets.
+     */
+    fun redirectTarget(currentUrl: String, location: String?): String? {
+        val raw = location.orEmpty()
+        if (raw.isEmpty() || raw.any { it.isWhitespace() || it.isISOControl() }) return null
+        val resolved = runCatching { URL(URL(currentUrl), raw) }.getOrNull() ?: return null
+        if (!resolved.protocol.equals("https", ignoreCase = true)) return null
+        if (resolved.host.isNullOrBlank()) return null
+        if (resolved.userInfo != null) return null
+        if (resolved.port > 0 && resolved.port != 443) return null
+        return resolved.toString()
     }
 
     /**

@@ -62,7 +62,11 @@ internal object BoundedRemoteImageCache {
         return bitmap
     }
 
-    /** Fetch bytes with a bounded stream; redirects still end at an https URL. */
+    /**
+     * Fetch bytes with a bounded stream. Redirects are followed manually up to
+     * [BoundedRemoteImages.MAX_REDIRECT_HOPS], and every hop is re-validated as
+     * HTTPS with a non-empty host (https→http downgrade is refused).
+     */
     fun fetchBounded(
         url: String,
         maxBytes: Int,
@@ -71,31 +75,48 @@ internal object BoundedRemoteImageCache {
         readTimeoutMs: Int = BoundedRemoteImages.READ_TIMEOUT_MS,
     ): ByteArray? {
         if (maxBytes <= 0) return null
-        val connection = try {
-            URL(url).openConnection() as? HttpURLConnection
-        } catch (_: Exception) {
-            null
-        } ?: return null
-        return try {
-            connection.connectTimeout = connectTimeoutMs
-            connection.readTimeout = readTimeoutMs
-            connection.instanceFollowRedirects = true
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("Accept", "image/*")
-            connection.setRequestProperty("User-Agent", userAgent)
-            if (connection.responseCode !in 200..299) {
+        var current = BoundedRemoteImages.httpsUrl(url) ?: return null
+        var hops = 0
+        while (true) {
+            val connection = try {
+                URL(current).openConnection() as? HttpURLConnection
+            } catch (_: Exception) {
                 null
-            } else if (connection.contentLengthLong > maxBytes) {
-                null
-            } else {
-                connection.inputStream.use { stream ->
-                    BoundedRemoteImages.readBounded(stream, maxBytes)
+            } ?: return null
+            var nextLocation: String? = null
+            var sawRedirect = false
+            val bytes = try {
+                connection.connectTimeout = connectTimeoutMs
+                connection.readTimeout = readTimeoutMs
+                connection.instanceFollowRedirects = false
+                connection.requestMethod = "GET"
+                connection.setRequestProperty("Accept", "image/*")
+                connection.setRequestProperty("User-Agent", userAgent)
+                val code = connection.responseCode
+                when {
+                    code in 300..399 && code != 304 -> {
+                        sawRedirect = true
+                        nextLocation = connection.getHeaderField("Location")
+                        null
+                    }
+                    code !in 200..299 -> null
+                    connection.contentLengthLong > maxBytes -> null
+                    else -> connection.inputStream.use { stream ->
+                        BoundedRemoteImages.readBounded(stream, maxBytes)
+                    }
                 }
+            } catch (_: Exception) {
+                null
+            } finally {
+                connection.disconnect()
             }
-        } catch (_: Exception) {
-            null
-        } finally {
-            connection.disconnect()
+            if (sawRedirect) {
+                if (hops >= BoundedRemoteImages.MAX_REDIRECT_HOPS) return null
+                current = BoundedRemoteImages.redirectTarget(current, nextLocation) ?: return null
+                hops++
+                continue
+            }
+            return bytes
         }
     }
 

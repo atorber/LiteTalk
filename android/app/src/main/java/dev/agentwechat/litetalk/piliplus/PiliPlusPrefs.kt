@@ -17,11 +17,23 @@ internal class PiliPrefs(context: Context) {
 
     private val prefs = context.getSharedPreferences("piliplus", Context.MODE_PRIVATE)
 
-    /** 默认清晰度（qn）。仅 64 / 32 两档，非法值回落 64。 */
+    /**
+     * 默认清晰度（qn）。与 [PiliSettingsCodec] 共用 `pili_player_default_qn` 单一键；
+     * 旧 `default_qn` 仅作读取迁移，下次写入时移除旧键。
+     */
     var defaultQn: Int
-        get() = prefs.getInt(KEY_DEFAULT_QN, 64).let { if (it == 32) 32 else 64 }
+        get() {
+            val map = prefs.all.mapValues { it.value.toString() }
+            val canonical = map[PiliSettingsCodec.KEY_DEFAULT_QN]?.toIntOrNull()
+            val legacy = if (prefs.contains(KEY_DEFAULT_QN)) prefs.getInt(KEY_DEFAULT_QN, 64) else null
+            return PiliDefaultQnResolver.resolve(canonical, legacy)
+        }
         set(value) {
-            prefs.edit().putInt(KEY_DEFAULT_QN, if (value == 32) 32 else 64).apply()
+            val next = playerSettings.copy(defaultQn = PiliSettingsRanges.normalizeQn(value))
+            val editor = prefs.edit()
+            for ((key, encoded) in PiliSettingsCodec.toMap(next)) editor.putString(key, encoded)
+            editor.remove(KEY_DEFAULT_QN)
+            editor.apply()
         }
 
     /** 播放器与弹幕过滤设置。 */
@@ -60,5 +72,5 @@ internal fun rememberPiliPlayerSettings(context: Context): Pair<PiliPlayerSettin
     }
 }
 
-/** 清晰度档位：本批只做 720P 与 480P（与 iOS 首批 durl 两档一致）。 */
-internal val piliQualityChoices: List<Int> = listOf(64, 32)
+/** 清晰度档位：与设置 codec 允许的常用 durl 档位一致（1080P / 720P / 480P）。 */
+internal val piliQualityChoices: List<Int> = listOf(80, 64, 32)

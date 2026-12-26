@@ -74,6 +74,21 @@ class BoundedRemoteImagesTest {
         assertTrue("zero-read loop must terminate quickly, reads=$reads", reads <= 512)
     }
 
+    @Test fun redirectTargetValidatesEveryHopStaysHttpsWithValidHost() {
+        val current = "https://cdn.example/a.jpg"
+        assertEquals("https://cdn2.example/b.jpg", BoundedRemoteImages.redirectTarget(current, "https://cdn2.example/b.jpg"))
+        assertEquals("https://cdn.example/c.jpg", BoundedRemoteImages.redirectTarget(current, "/c.jpg"))
+        assertEquals("https://cdn2.example/b.jpg", BoundedRemoteImages.redirectTarget(current, "//cdn2.example/b.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "http://cdn2.example/b.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "https:///no-host"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "https://user:pass@cdn.example/a.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "https://cdn.example:8443/a.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, ""))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "https://cdn.example/a b.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, "https://cdn.example/a\n.jpg"))
+        assertNull(BoundedRemoteImages.redirectTarget(current, null))
+    }
+
     @Test fun readBounded_stopsReadingAfterCrossingCap() {
         var observed = 0
         val stream = object : InputStream() {
