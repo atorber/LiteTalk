@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -111,6 +112,7 @@ internal fun TranslatePanel(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    BackHandler(onBack = onBack)
     val colors = PyTheme.colors
     val type = PyTheme.type
     val context = LocalContext.current
@@ -120,6 +122,7 @@ internal fun TranslatePanel(
     val prefStore = remember(context) { TranslatePreferenceStore(context) }
     val systemLanguageTag = remember { Locale.getDefault().toLanguageTag() }
     val ocrEngine = remember { MlKitChineseImageOcrEngine() }
+    val ocrGate = remember(account) { OcrRequestGate() }
 
     var preferences by remember(account) { mutableStateOf(prefStore.load()) }
     var tab by remember(account) { mutableStateOf(TranslateTab.Text) }
@@ -141,6 +144,7 @@ internal fun TranslatePanel(
 
     DisposableEffect(account) {
         onDispose {
+            ocrGate.invalidate()
             ocrJob?.cancel()
             ocrJob = null
             decodedImage = null
@@ -191,6 +195,7 @@ internal fun TranslatePanel(
 
     fun runOcrForUri(uri: Uri?) {
         ocrJob?.cancel()
+        val token = ocrGate.begin()
         if (uri == null) {
             ocrState = OcrTranslateUiState.Error("未选择图片。")
             return
@@ -201,28 +206,37 @@ internal fun TranslatePanel(
             try {
                 when (val loaded = OcrBitmapLoader.load(context.contentResolver, uri)) {
                     is OcrBitmapLoadResult.Failed -> {
-                        decodedImage = null
-                        ocrState = OcrTranslateUiState.Error(loaded.message)
+                        if (ocrGate.isCurrent(token)) {
+                            decodedImage = null
+                            ocrState = OcrTranslateUiState.Error(loaded.message)
+                        }
                     }
                     is OcrBitmapLoadResult.Loaded -> {
-                        decodedImage = loaded.image
+                        if (ocrGate.isCurrent(token)) decodedImage = loaded.image
                         val result = ocrEngine.recognize(loaded.image.bitmap)
-                        ocrState = OcrTranslateStateMachine.applyRecognitionResult(result)
+                        if (ocrGate.isCurrent(token)) {
+                            ocrState = OcrTranslateStateMachine.applyRecognitionResult(result)
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
-                ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                if (ocrGate.isCurrent(token)) {
+                    ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                }
                 throw cancelled
             } catch (err: Exception) {
-                ocrState = OcrTranslateUiState.Error(
-                    err.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。",
-                )
+                if (ocrGate.isCurrent(token)) {
+                    ocrState = OcrTranslateUiState.Error(
+                        err.message?.takeIf { it.isNotBlank() } ?: "图片文字识别失败，请重试。",
+                    )
+                }
             }
         }
     }
 
     fun translateOcrText(language: String = preferences.effectiveLanguageCode(systemLanguageTag)) {
         ocrJob?.cancel()
+        val token = ocrGate.begin()
         val next = OcrTranslateStateMachine.beginTranslation(ocrState, language)
         ocrState = next
         if (next !is OcrTranslateUiState.Translating) return
@@ -233,16 +247,22 @@ internal fun TranslatePanel(
                     targetLang = language,
                 )
                 val outcome = TranslateClient.translateText(currentCall, request, language)
-                ocrState = OcrTranslateStateMachine.applyTranslationOutcome(next, language, outcome)
+                if (ocrGate.isCurrent(token)) {
+                    ocrState = OcrTranslateStateMachine.applyTranslationOutcome(next, language, outcome)
+                }
             } catch (cancelled: CancellationException) {
-                ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                if (ocrGate.isCurrent(token)) {
+                    ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
+                }
                 throw cancelled
             } catch (_: Exception) {
-                ocrState = OcrTranslateStateMachine.applyTranslationOutcome(
-                    next,
-                    language,
-                    TranslateEntryState.Failed(tr("翻译服务暂时不可用，请稍后重试。")),
-                )
+                if (ocrGate.isCurrent(token)) {
+                    ocrState = OcrTranslateStateMachine.applyTranslationOutcome(
+                        next,
+                        language,
+                        TranslateEntryState.Failed(tr("翻译服务暂时不可用，请稍后重试。")),
+                    )
+                }
             }
         }
     }
@@ -363,11 +383,13 @@ internal fun TranslatePanel(
                     onPickImage = { imagePickerLauncher.launch("image/*") },
                     onReRecognize = { runOcrForUri(selectedImageUri) },
                     onCancelActive = {
+                        ocrGate.invalidate()
                         ocrJob?.cancel()
                         ocrJob = null
                         ocrState = OcrTranslateStateMachine.cancelActive(ocrState)
                     },
                     onClear = {
+                        ocrGate.invalidate()
                         ocrJob?.cancel()
                         ocrJob = null
                         selectedImageUri = null
@@ -375,7 +397,9 @@ internal fun TranslatePanel(
                         ocrState = OcrTranslateStateMachine.reset()
                     },
                     onEditRecognizedText = { edited ->
-                        ocrState = OcrTranslateStateMachine.updateRecognizedText(ocrState, edited)
+                        if (ocrState !is OcrTranslateUiState.Translating) {
+                            ocrState = OcrTranslateStateMachine.updateRecognizedText(ocrState, edited)
+                        }
                     },
                     onTranslate = { translateOcrText() },
                     onSwitchLanguage = { openLanguagePicker(true) },
@@ -577,9 +601,17 @@ private fun ImageOcrTranslateSection(
                 value = recognizedText,
                 onValueChange = onEditRecognizedText,
                 placeholder = "识别到的文字将显示在这里",
+                enabled = state !is OcrTranslateUiState.Translating,
                 modifier = Modifier.fillMaxWidth(),
                 minHeight = 110,
             )
+            if (state is OcrTranslateUiState.Translating) {
+                Text(
+                    text = "翻译进行中，完成后可编辑原文。",
+                    style = type.caption,
+                    color = colors.tertiaryText,
+                )
+            }
             if (engineName.isNotBlank()) {
                 Text(
                     text = engineName,
@@ -867,6 +899,7 @@ private fun TranslateTextArea(
     placeholder: String,
     modifier: Modifier = Modifier,
     minHeight: Int = 120,
+    enabled: Boolean = true,
 ) {
     val colors = PyTheme.colors
     val type = PyTheme.type
@@ -884,6 +917,7 @@ private fun TranslateTextArea(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
+            enabled = enabled,
             textStyle = type.body.copy(color = colors.primaryText),
             cursorBrush = SolidColor(colors.accent),
             modifier = Modifier.fillMaxWidth().heightIn(min = minHeight.dp),

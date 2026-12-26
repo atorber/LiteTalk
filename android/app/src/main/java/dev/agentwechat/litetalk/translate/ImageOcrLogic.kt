@@ -11,6 +11,24 @@ internal data class ImageRotationTransform(
     val flipHorizontal: Boolean = false,
 ) {
     val isIdentity: Boolean get() = rotationDegrees == 0 && !flipHorizontal
+
+    /**
+     * 标准 EXIF 矫正顺序：先按顺时针旋转（90/180/270），再水平镜像。
+     * Android Matrix 的 `postRotate` 后接 `postScale(-1, 1)` 恰好合成 S·R，
+     * 若反过来（先 scale 再 rotate）会把 EXIF 5（transpose）与 7（transverse）互换。
+     */
+    fun transformVector(x: Float, y: Float): Pair<Float, Float> {
+        val (rx, ry) = when (((rotationDegrees % 360) + 360) % 360) {
+            90 -> -y to x
+            180 -> -x to -y
+            270 -> y to -x
+            else -> x to y
+        }
+        val fx = if (flipHorizontal) -rx else rx
+        val fy = ry
+        // Normalize -0.0f to 0.0f so callers/tests can compare vectors structurally.
+        return (if (fx == 0f) 0f else fx) to (if (fy == 0f) 0f else fy)
+    }
 }
 
 /** 图片输入校验与降采样结果。 */
@@ -209,8 +227,12 @@ internal object OcrTranslateStateMachine {
         is OcrRecognitionResult.Failed -> OcrTranslateUiState.Error(result.message)
     }
 
-    /** 允许用户在翻译前微调识别结果；若先前已有译文则回到 Recognized 状态等待重新翻译。 */
+    /**
+     * 允许用户在翻译前微调识别结果；若先前已有译文则回到 Recognized 状态等待重新翻译。
+     * 翻译进行中禁止编辑（返回当前状态），避免旧任务结果覆盖用户新输入。
+     */
     fun updateRecognizedText(current: OcrTranslateUiState, newText: String): OcrTranslateUiState {
+        if (current is OcrTranslateUiState.Translating) return current
         val engine = current.activeEngineName ?: return current
         val lines = newText.lines().count { it.isNotBlank() }
         return OcrTranslateUiState.Recognized(
@@ -298,4 +320,84 @@ internal object OcrTranslateStateMachine {
     }
 
     fun reset(): OcrTranslateUiState = OcrTranslateUiState.Idle
+}
+
+/**
+ * 单任务代际门闸：每次开始识别/翻译都递增 token，旧协程的取消/结果回调必须
+ * 通过 [isCurrent] 检查后才能写入 UI 状态，避免竞态覆盖新任务。
+ */
+internal class OcrRequestGate {
+    private var generation = 0L
+
+    @Synchronized
+    fun begin(): Long {
+        generation += 1
+        return generation
+    }
+
+    @Synchronized
+    fun invalidate() {
+        generation += 1
+    }
+
+    @Synchronized
+    fun isCurrent(token: Long): Boolean = token == generation
+}
+
+/** 聊天图片 OCR 本地优先结果：本地成功直接展示；不可用/失败/无文字时由 UI 提示并允许远端降级。 */
+internal sealed interface ChatImageOcrOutcome {
+    data class Ready(
+        val text: String,
+        val engineLabel: String,
+    ) : ChatImageOcrOutcome
+
+    data class LocalFailed(
+        val reason: String,
+        val empty: Boolean = false,
+    ) : ChatImageOcrOutcome
+}
+
+internal object ChatImageOcrPolicy {
+    fun decide(result: OcrRecognitionResult, qrText: String?): ChatImageOcrOutcome {
+        val parts = mutableListOf<String>()
+        var engineLabel = "端侧二维码识别"
+        when (result) {
+            is OcrRecognitionResult.Recognized -> {
+                val text = result.text.trim()
+                if (text.isNotEmpty()) {
+                    parts.add(text)
+                    engineLabel = result.engineName
+                }
+            }
+            OcrRecognitionResult.Empty -> Unit
+            is OcrRecognitionResult.Unavailable -> {
+                if (qrText.isNullOrBlank()) {
+                    return ChatImageOcrOutcome.LocalFailed(
+                        reason = "端侧 OCR 不可用：${result.reason}",
+                    )
+                }
+            }
+            is OcrRecognitionResult.Failed -> {
+                if (qrText.isNullOrBlank()) {
+                    return ChatImageOcrOutcome.LocalFailed(
+                        reason = "端侧 OCR 识别失败：${result.message}",
+                    )
+                }
+            }
+        }
+        if (!qrText.isNullOrBlank()) {
+            parts.add("【二维码/条码内容】\n$qrText")
+        }
+        if (parts.isNotEmpty()) {
+            return ChatImageOcrOutcome.Ready(
+                text = parts.joinToString("\n\n"),
+                engineLabel = engineLabel,
+            )
+        }
+        return ChatImageOcrOutcome.LocalFailed(
+            reason = "未在图片中识别到文字或二维码内容。",
+            empty = result is OcrRecognitionResult.Empty ||
+                (result is OcrRecognitionResult.Recognized && result.text.isBlank()),
+        )
+    }
 }

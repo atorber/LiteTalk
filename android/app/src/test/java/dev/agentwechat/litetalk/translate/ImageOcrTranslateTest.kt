@@ -77,6 +77,33 @@ class ImageOcrTranslateTest {
     }
 
     @Test
+    fun exifTransposeAndTransverseApplyRotateBeforeHorizontalFlipMatrix() {
+        // Standard EXIF 5 (transpose) is R90 then flip horizontal: (1,0)->(0,1), (0,1)->(1,0).
+        val transpose = OcrImageDownsampling.exifOrientationToTransform(
+            OcrImageDownsampling.EXIF_ORIENTATION_TRANSPOSE,
+        )
+        assertEquals(1.0f to 0.0f, transpose.transformVector(0f, 1f))
+        assertEquals(0.0f to 1.0f, transpose.transformVector(1f, 0f))
+        assertEquals(1.0f to 1.0f, transpose.transformVector(1f, 1f))
+
+        // Standard EXIF 7 (transverse) is R270 then flip horizontal: (1,0)->(0,-1), (0,1)->(-1,0).
+        val transverse = OcrImageDownsampling.exifOrientationToTransform(
+            OcrImageDownsampling.EXIF_ORIENTATION_TRANSVERSE,
+        )
+        assertEquals(0.0f to -1.0f, transverse.transformVector(1f, 0f))
+        assertEquals(-1.0f to 0.0f, transverse.transformVector(0f, 1f))
+        assertEquals(-1.0f to -1.0f, transverse.transformVector(1f, 1f))
+        // The old (flip-then-rotate) order swapped EXIF 5 and 7, so the two must differ.
+        assertFalse(transpose.transformVector(1f, 0f) == transverse.transformVector(1f, 0f))
+
+        // EXIF 6 / 8 rotations (no mirror) keep orientation unambiguous.
+        val rot90 = OcrImageDownsampling.exifOrientationToTransform(OcrImageDownsampling.EXIF_ORIENTATION_ROTATE_90)
+        assertEquals(0.0f to 1.0f, rot90.transformVector(1f, 0f))
+        val rot270 = OcrImageDownsampling.exifOrientationToTransform(OcrImageDownsampling.EXIF_ORIENTATION_ROTATE_270)
+        assertEquals(0.0f to -1.0f, rot270.transformVector(1f, 0f))
+    }
+
+    @Test
     fun stateTransitionsCoverIdleLoadingEmptyErrorUnavailableAndCancel() {
         var state: OcrTranslateUiState = OcrTranslateUiState.Idle
         state = OcrTranslateStateMachine.beginRecognition()
@@ -179,5 +206,67 @@ class ImageOcrTranslateTest {
         val rejected = OcrTranslateStateMachine.beginTranslation(oversized, "en")
         assertTrue(rejected is OcrTranslateUiState.TranslateFailed)
         assertFalse(rejected is OcrTranslateUiState.Translating)
+    }
+
+    @Test
+    fun translationInProgressIgnoresRecognizedTextEditsAndStaleRequestTokensAreDropped() {
+        val recognized = OcrTranslateStateMachine.applyRecognitionResult(
+            OcrRecognitionResult.Recognized("原文", 1, "ML Kit 端侧中文 OCR"),
+        )
+        val translating = OcrTranslateStateMachine.beginTranslation(recognized, "en")
+        assertTrue(translating is OcrTranslateUiState.Translating)
+        // Editing during translation must not overwrite the in-flight recognized text.
+        val ignoredEdit = OcrTranslateStateMachine.updateRecognizedText(translating, "用户新输入")
+        assertEquals(translating, ignoredEdit)
+        assertEquals("原文", ignoredEdit.activeRecognizedText)
+
+        val gate = OcrRequestGate()
+        val first = gate.begin()
+        assertTrue(gate.isCurrent(first))
+        val second = gate.begin()
+        assertFalse(gate.isCurrent(first))
+        assertTrue(gate.isCurrent(second))
+        gate.invalidate()
+        assertFalse(gate.isCurrent(second))
+    }
+
+    @Test
+    fun chatImageOcrPolicyPrefersLocalResultsAndOffersRemoteFallbackOnLocalFailure() {
+        val recognized = ChatImageOcrPolicy.decide(
+            OcrRecognitionResult.Recognized("本地文字", 1, "ML Kit 端侧中文 OCR（本机离线）"),
+            qrText = "https://example.test",
+        )
+        assertTrue(recognized is ChatImageOcrOutcome.Ready)
+        recognized as ChatImageOcrOutcome.Ready
+        assertTrue(recognized.text.contains("本地文字"))
+        assertTrue(recognized.text.contains("二维码/条码内容"))
+        assertEquals("ML Kit 端侧中文 OCR（本机离线）", recognized.engineLabel)
+
+        val unavailable = ChatImageOcrPolicy.decide(
+            OcrRecognitionResult.Unavailable("缺少端侧 OCR 运行时"),
+            qrText = null,
+        )
+        assertTrue(unavailable is ChatImageOcrOutcome.LocalFailed)
+        assertTrue((unavailable as ChatImageOcrOutcome.LocalFailed).reason.contains("缺少端侧 OCR 运行时"))
+        assertFalse(unavailable.empty)
+
+        val failed = ChatImageOcrPolicy.decide(
+            OcrRecognitionResult.Failed("识别超时"),
+            qrText = null,
+        )
+        assertTrue(failed is ChatImageOcrOutcome.LocalFailed)
+        assertTrue((failed as ChatImageOcrOutcome.LocalFailed).reason.contains("识别超时"))
+
+        val empty = ChatImageOcrPolicy.decide(OcrRecognitionResult.Empty, qrText = null)
+        assertTrue(empty is ChatImageOcrOutcome.LocalFailed)
+        assertTrue((empty as ChatImageOcrOutcome.LocalFailed).empty)
+
+        // Local runtime unavailable still surfaces a locally decoded QR payload.
+        val qrOnly = ChatImageOcrPolicy.decide(
+            OcrRecognitionResult.Unavailable("缺模型"),
+            qrText = "https://qr.example",
+        )
+        assertTrue(qrOnly is ChatImageOcrOutcome.Ready)
+        assertTrue((qrOnly as ChatImageOcrOutcome.Ready).text.contains("https://qr.example"))
     }
 }

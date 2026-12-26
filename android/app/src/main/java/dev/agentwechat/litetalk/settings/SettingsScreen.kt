@@ -83,6 +83,7 @@ internal fun SettingsScreen(
     footer: (@Composable () -> Unit)? = null,
     callFeature: (suspend (JSONObject) -> JSONObject)? = null,
     onAccountDisconnected: (() -> Unit)? = null,
+    onOpenTranslate: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val preferences = rememberAppPreferences()
@@ -402,6 +403,22 @@ internal fun SettingsScreen(
                         Icon(PyIcons.security, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(10.dp))
                         Text("连接与账号生命周期管理", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
+                        Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            if (onOpenTranslate != null) {
+                SettingsSection("翻译与图片 OCR", footer = "端侧离线中文 OCR + 一键翻译，支持聊天图片长按本地识别。") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenTranslate() }
+                            .padding(horizontal = PyDim.pagePadding, vertical = PyDim.rowVertical),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(PyIcons.image, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("图片 OCR 与翻译", style = type.body, color = colors.primaryText, modifier = Modifier.weight(1f))
                         Icon(PyIcons.chevronRight, contentDescription = null, tint = colors.tertiaryText, modifier = Modifier.size(16.dp))
                     }
                 }

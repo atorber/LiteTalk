@@ -33,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -58,8 +59,13 @@ import androidx.compose.ui.unit.dp
 import dev.agentwechat.litetalk.pyui.PyDialog
 import dev.agentwechat.litetalk.pyui.PyDialogSize
 import dev.agentwechat.litetalk.pyui.PyIcons
+import dev.agentwechat.litetalk.pyui.PyPrimaryButton
 import dev.agentwechat.litetalk.pyui.PyRowDivider
+import dev.agentwechat.litetalk.pyui.PySecondaryButton
 import dev.agentwechat.litetalk.pyui.PyTheme
+import dev.agentwechat.litetalk.translate.ChatImageOcrOutcome
+import dev.agentwechat.litetalk.translate.ChatImageOcrPolicy
+import dev.agentwechat.litetalk.translate.MlKitChineseImageOcrEngine
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -345,18 +351,63 @@ internal fun MessageTranslateOcrDialog(
     var loading by remember { mutableStateOf(true) }
     var resultText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var useRemoteOcr by remember(mode, serverID) { mutableStateOf(false) }
+    var ocrAttempt by remember(mode, serverID) { mutableIntStateOf(0) }
+    var ocrFallbackAllowed by remember(mode, serverID) { mutableStateOf(false) }
+    var ocrSourceLabel by remember(mode, serverID) { mutableStateOf<String?>(null) }
+    val localOcrEngine = remember { MlKitChineseImageOcrEngine() }
 
     val isVoice = mode == "voice_to_text"
     val isOcr = mode == "image_ocr"
 
-    LaunchedEffect(mode, sourceText, serverID) {
+    LaunchedEffect(mode, sourceText, serverID, useRemoteOcr, ocrAttempt) {
         loading = true
         errorText = null
+        resultText = null
         if (isOcr) {
             val row = voiceRow
             val reader = readMedia
             if (row == null || reader == null) {
                 errorText = "图片会话未就绪，无法读取图片进行识别。"
+                loading = false
+                return@LaunchedEffect
+            }
+            if (!useRemoteOcr) {
+                var localOutcome: ChatImageOcrOutcome? = null
+                var readFailure: String? = null
+                val read = runCatching {
+                    reader(row).use { media ->
+                        val bmp = (media as? MediaReader.Image)?.bitmap
+                        if (bmp == null) {
+                            readFailure = "当前图片消息不是可识别的图片类型。"
+                        } else {
+                            val qr = withContext(Dispatchers.Default) { decodeQrFromBitmap(bmp) }
+                            val result = localOcrEngine.recognize(bmp)
+                            localOutcome = ChatImageOcrPolicy.decide(result, qr)
+                        }
+                    }
+                }
+                if (read.isFailure && localOutcome == null) {
+                    readFailure = read.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                        ?: "图片读取失败，请稍后重试。"
+                }
+                when (val outcome = localOutcome) {
+                    is ChatImageOcrOutcome.Ready -> {
+                        resultText = outcome.text
+                        ocrSourceLabel = outcome.engineLabel
+                        ocrFallbackAllowed = false
+                    }
+                    is ChatImageOcrOutcome.LocalFailed -> {
+                        errorText = "${outcome.reason} 可重试本地识别，或改用远端识别（会上传图片）。"
+                        ocrSourceLabel = null
+                        ocrFallbackAllowed = true
+                    }
+                    null -> {
+                        errorText = readFailure ?: "图片读取失败，请稍后重试。"
+                        ocrSourceLabel = null
+                        ocrFallbackAllowed = true
+                    }
+                }
                 loading = false
                 return@LaunchedEffect
             }
@@ -376,6 +427,7 @@ internal fun MessageTranslateOcrDialog(
 
             if (jpegB64 == null) {
                 errorText = "图片读取失败，请稍后重试。"
+                ocrFallbackAllowed = true
                 loading = false
                 return@LaunchedEffect
             }
@@ -421,8 +473,12 @@ internal fun MessageTranslateOcrDialog(
 
             if (lines.isNotEmpty()) {
                 resultText = lines.joinToString("\n\n")
+                ocrSourceLabel = "远端 ocr_image 识别"
+                ocrFallbackAllowed = true
             } else {
                 errorText = "未在图片中识别到文字或二维码内容。"
+                ocrSourceLabel = null
+                ocrFallbackAllowed = true
             }
             loading = false
             return@LaunchedEffect
@@ -536,13 +592,54 @@ internal fun MessageTranslateOcrDialog(
                 }
             }
             errorText != null -> {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(PyIcons.warning, contentDescription = null, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
-                    Text(errorText!!, style = type.body, color = colors.secondaryText)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(PyIcons.warning, contentDescription = null, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
+                        Text(errorText!!, style = type.body, color = colors.secondaryText)
+                    }
+                    if (isOcr && ocrFallbackAllowed) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!useRemoteOcr) {
+                                PyPrimaryButton(
+                                    text = "改用远端识别",
+                                    onClick = {
+                                        useRemoteOcr = true
+                                        ocrFallbackAllowed = false
+                                        ocrAttempt++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PySecondaryButton(
+                                    text = "重试本地识别",
+                                    onClick = { ocrAttempt++ },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                PyPrimaryButton(
+                                    text = "重试远端识别",
+                                    onClick = { ocrAttempt++ },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PySecondaryButton(
+                                    text = "重试本地离线识别",
+                                    onClick = {
+                                        useRemoteOcr = false
+                                        ocrAttempt++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             else -> {
-                Text(resultText.orEmpty(), style = type.body, color = colors.primaryText)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(resultText.orEmpty(), style = type.body, color = colors.primaryText)
+                    if (isOcr && !ocrSourceLabel.isNullOrBlank()) {
+                        Text(ocrSourceLabel!!, style = type.caption, color = colors.tertiaryText)
+                    }
+                }
             }
         }
     }

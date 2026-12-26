@@ -127,15 +127,16 @@ internal object OcrBitmapLoader {
         return name to size
     }
 
-    private fun applyExifTransform(source: Bitmap, exifOrientation: Int): Bitmap {
+    internal fun applyExifTransform(source: Bitmap, exifOrientation: Int): Bitmap {
         val transform = OcrImageDownsampling.exifOrientationToTransform(exifOrientation)
         if (transform.isIdentity) return source
         val matrix = Matrix().apply {
-            if (transform.flipHorizontal) {
-                postScale(-1f, 1f)
-            }
+            // 先旋转后水平镜像（S·R），匹配 EXIF 5 transpose / 7 transverse 标准定义。
             if (transform.rotationDegrees != 0) {
                 postRotate(transform.rotationDegrees.toFloat())
+            }
+            if (transform.flipHorizontal) {
+                postScale(-1f, 1f)
             }
         }
         return try {

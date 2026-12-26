@@ -90,6 +90,7 @@ import dev.agentwechat.litetalk.PendingExternalShare
 import dev.agentwechat.litetalk.chat.ChatMediaPreparer
 import dev.agentwechat.litetalk.pyui.PyAvatar
 import dev.agentwechat.litetalk.settings.SettingsScreen
+import dev.agentwechat.litetalk.translate.TranslatePanel
 import dev.agentwechat.litetalk.settings.observeAsState
 import dev.agentwechat.litetalk.settings.rememberAppPreferences
 import dev.agentwechat.litetalk.webview.WeChatWebScene
@@ -219,6 +220,7 @@ internal fun WorkspaceShell(
     var showMigration by remember(saved.account) { mutableStateOf(false) }
     var showPaymentServices by remember(saved.account) { mutableStateOf(false) }
     var showQrScanner by remember(saved.account) { mutableStateOf(false) }
+    var showTranslate by remember(saved.account) { mutableStateOf(false) }
     val appPrefs = rememberAppPreferences()
     val prefSnapshot = appPrefs.observeAsState()
 
@@ -255,7 +257,8 @@ internal fun WorkspaceShell(
         activePrivateChat != null ||
         showMigration ||
         showPaymentServices ||
-        showQrScanner
+        showQrScanner ||
+        showTranslate
 
     BackHandler(enabled = !hasModalOverlay && tab != WorkspaceTab.Messages) {
         tab = WorkspaceTab.Messages
@@ -435,6 +438,7 @@ internal fun WorkspaceShell(
                                     account = saved.account,
                                     callFeature = controller::featureCall,
                                     onAccountDisconnected = onSwitchAccount,
+                                    onOpenTranslate = { showTranslate = true },
                                     footer = if (BuildConfig.DEBUG) {
                                         {
                                             DeveloperSelfCheck(
@@ -580,6 +584,16 @@ internal fun WorkspaceShell(
                         activeWebViewer = ActiveWebViewer(url = url, title = title, scene = WeChatWebScene.UNKNOWN)
                     },
                     onBack = { showQrScanner = false },
+                )
+            }
+
+            // Reachable TranslatePanel entry (text / offline image OCR / web translation)
+            if (showTranslate) {
+                TranslatePanel(
+                    account = saved.account,
+                    call = controller::featureCall,
+                    onBack = { showTranslate = false },
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
 
