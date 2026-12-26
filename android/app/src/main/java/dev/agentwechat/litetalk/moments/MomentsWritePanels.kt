@@ -60,12 +60,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** 朋友圈发布可见性（与 Rust `PublishIntent.visibility` 一致）。 */
+/**
+ * 朋友圈发布可见性。wire 值必须落在 Rust `moments::accepts_publish` 接受的集合
+ * `friends | only_me | visible_to | hidden_from` 内（与 iOS MomentsComposer 一致）。
+ */
 internal enum class MomentVisibility(val wire: String, val label: String) {
-    PUBLIC("public", "公开"),
-    PRIVATE("private", "仅自己可见"),
-    INCLUDE("include", "部分可见"),
-    EXCLUDE("exclude", "不给谁看"),
+    PUBLIC("friends", "公开"),
+    PRIVATE("only_me", "仅自己可见"),
+    INCLUDE("visible_to", "部分可见"),
+    EXCLUDE("hidden_from", "不给谁看"),
 }
 
 /** 朋友圈发布内容模式（对齐 Rust `MomentPostShareCard` 富内容发表）。 */
